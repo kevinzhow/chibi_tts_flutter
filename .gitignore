@@ -1,0 +1,14 @@
+.dart_tool/
+build/
+pubspec.lock
+rust/target/
+*.gguf
+*.zip
+*.tsv
+*.wav
+*.opus
+*.so
+*.dylib
+*.dll
+*.a
+.DS_Store
