@@ -112,19 +112,20 @@ pub fn check(word: &str, reading: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The run of letters text[start..end] read as a unit -> (where its replacement starts, the reading), or None if it is
-/// not one of UNITS right after a digit (or a digit and a space) and before anything but a digit.
-fn unit_at(text: &str, start: usize, end: usize) -> Option<(usize, &'static str)> {
+/// The run of letters text[start..end] read as a unit -> (where its replacement starts, where the unit letters start,
+/// the reading), or None if it is not one of UNITS right after a digit (or a digit and a space) and before anything but
+/// a digit.
+fn unit_at(text: &str, start: usize, end: usize) -> Option<(usize, usize, &'static str)> {
     let reading = UNITS.iter().find(|(unit, _)| *unit == &text[start..end])?.1;
     let bytes = text.as_bytes();
     if bytes.get(end).is_some_and(u8::is_ascii_digit) {
         return None;
     }
     if start >= 1 && bytes[start - 1].is_ascii_digit() {
-        return Some((start, reading));
+        return Some((start, start, reading));
     }
     if start >= 2 && bytes[start - 1] == b' ' && bytes[start - 2].is_ascii_digit() {
-        return Some((start - 1, reading));
+        return Some((start - 1, start, reading));
     }
     None
 }
@@ -205,12 +206,19 @@ impl Words {
     /// runs of ASCII letters are English words, and a run with a Latin letter that is not ASCII (Zürich) is left to the
     /// model.
     pub fn find(&self, text: &str, given: &Words) -> (String, Vec<Span>) {
+        let (out, spans, _) = self.find_mapped(text, given);
+        (out, spans)
+    }
+
+    /// Like [`Words::find`], and also returns a character mapping of length `out.chars().count()` giving each output
+    /// character's `(char_start, char_end)` range in `text`.
+    pub fn find_mapped(&self, text: &str, given: &Words) -> (String, Vec<Span>, Vec<(usize, usize)>) {
         let runs = ascii_runs(text);
         let layers = [given, self];
         let longest = given.longest.max(self.longest);
         let (mut out, mut spans) = (String::with_capacity(text.len()), Vec::new());
-        // How much of the text is in `out`, how many characters that has, and the first run that has not begun yet.
-        let (mut done, mut count, mut run) = (0, 0, 0);
+        let mut char_map: Vec<(usize, usize)> = Vec::with_capacity(text.chars().count());
+        let (mut done, mut done_char, mut count, mut run) = (0, 0, 0, 0);
         for (at, _) in text.char_indices() {
             if at < done {
                 continue;
@@ -219,34 +227,63 @@ impl Words {
                 run += 1;
             }
             let here = runs.get(run).filter(|r| r.0 == at);
-            let unit = here.and_then(|&(start, end)| unit_at(text, start, end).map(|(from, reading)| (from, end, reading)));
+            let unit = here.and_then(|&(start, end)| {
+                unit_at(text, start, end)
+                    .map(|(replace_from, source_start, reading)| (replace_from, source_start, end, reading))
+            });
             let english = if here.is_some() && unit.is_none() { english_at(&layers, text, &runs[run..]) } else { None };
-            let replaced = unit.map(|u| u.1).or(english.map(|e| e.0));
+            let replaced = unit.map(|u| u.2).or(english.map(|e| e.0));
             let other = other_at(&layers, longest, text, at).filter(|&(end, _)| replaced.is_none_or(|r| end >= r));
-            let (start, end, kana, accent, stays) = match (other, unit, english) {
+            let (start, source_start, end, kana, accent, stays) = match (other, unit, english) {
                 (Some((end, reading)), _, _) => {
                     let (kana, accent) = kana_and_accent(reading).expect("a checked reading");
-                    (at, end, kana, accent, true)
+                    (at, at, end, kana, accent, true)
                 }
-                (None, Some((from, end, reading)), _) => (from, end, reading.to_owned(), None, false),
+                (None, Some((replace_from, source_start, end, reading)), _) => {
+                    (replace_from, source_start, end, reading.to_owned(), None, false)
+                }
                 (None, None, Some((end, reading))) => {
                     let (kana, accent) = kana_and_accent(reading).expect("a checked reading");
-                    (at, end, kana, accent, false)
+                    (at, at, end, kana, accent, false)
                 }
                 (None, None, None) => continue,
             };
-            out.push_str(&text[done..start]);
-            count += text[done..start].chars().count();
+            let prefix = &text[done..start];
+            let prefix_chars = prefix.chars().count();
+            out.push_str(prefix);
+            for k in 0..prefix_chars {
+                char_map.push((done_char + k, done_char + k + 1));
+            }
+            count += prefix_chars;
+            let match_char_start = done_char + prefix_chars;
+            let match_char_len = text[start..end].chars().count();
+            let match_char_end = match_char_start + match_char_len;
+            let source_char_start = match_char_start + text[start..source_start].chars().count();
             let written = if stays { &text[start..end] } else { &kana };
-            let next = count + written.chars().count();
+            let written_chars = written.chars().count();
+            let next = count + written_chars;
             out.push_str(written);
+            if stays {
+                for k in 0..match_char_len {
+                    char_map.push((match_char_start + k, match_char_start + k + 1));
+                }
+            } else {
+                for _ in 0..written_chars {
+                    char_map.push((source_char_start, match_char_end));
+                }
+            }
             if stays || accent.is_some() {
                 spans.push(Span { start: count, end: next, kana, accent });
             }
-            (done, count) = (end, next);
+            (done, done_char, count) = (end, match_char_end, next);
         }
-        out.push_str(&text[done..]);
-        (out, spans)
+        let tail = &text[done..];
+        let tail_chars = tail.chars().count();
+        out.push_str(tail);
+        for k in 0..tail_chars {
+            char_map.push((done_char + k, done_char + k + 1));
+        }
+        (out, spans, char_map)
     }
 }
 
@@ -301,18 +338,36 @@ fn other_at<'a>(layers: &[&'a Words], longest: usize, text: &str, start: usize) 
 /// The kana the reading head gave, each with the index of its character, with those of each span's characters replaced by
 /// the span's -> the kana, and the bytes of it that each span's are.
 pub fn take_kana(kana: &[(&str, usize)], spans: &[Span]) -> (String, Vec<(usize, usize)>) {
-    let (mut out, mut places) = (String::new(), Vec::new());
+    let (out, places, _) = take_kana_mapped(kana, spans);
+    (out, places)
+}
+
+/// Like [`take_kana`], and also returns a source character range `(char_start, char_end)` for every character in the
+/// returned reading string.
+pub fn take_kana_mapped(kana: &[(&str, usize)], spans: &[Span]) -> (String, Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let (mut out, mut places, mut char_ranges) = (String::new(), Vec::new(), Vec::new());
     let mut rest = kana.iter().peekable();
     for span in spans {
-        while let Some((k, _)) = rest.next_if(|k| k.1 < span.start) {
+        while let Some((k, char_idx)) = rest.next_if(|k| k.1 < span.start) {
             out.push_str(k);
+            for _ in k.chars() {
+                char_ranges.push((*char_idx, *char_idx + 1));
+            }
         }
         while rest.next_if(|k| k.1 < span.end).is_some() {}
         places.push((out.len(), out.len() + span.kana.len()));
         out.push_str(&span.kana);
+        for _ in span.kana.chars() {
+            char_ranges.push((span.start, span.end));
+        }
     }
-    out.extend(rest.map(|k| k.0));
-    (out, places)
+    for (k, char_idx) in rest {
+        out.push_str(k);
+        for _ in k.chars() {
+            char_ranges.push((*char_idx, *char_idx + 1));
+        }
+    }
+    (out, places, char_ranges)
 }
 
 /// The accent head's answers for each mora: whether the pitch falls after it, the boundary after it as an index of the
@@ -455,5 +510,42 @@ mod tests {
         let kana = [("フ", 0), ("カ", 0), ("ズ", 1), ("サ", 2), ("ン", 3)];
         assert_eq!(take_kana(&kana, &[span(0, 2, "フカツ", Some(2))]), ("フカツサン".into(), vec![(0, 9)]));
         assert_eq!(take_kana(&kana[..1], &[span(1, 2, "イ", Some(0))]), ("フイ".into(), vec![(3, 6)]));
+    }
+
+    #[test]
+    fn find_mapped_preserves_char_ranges_for_english_units_and_stays() {
+        let dict = words(&[("push", "プ'ッシュ"), ("東京都", "トーキョ'ート")]);
+        let input = "東京都でPUSH、30 mph歩く";
+        let (out, spans, map) = dict.find_mapped(input, &Words::default());
+        assert_eq!((out.clone(), spans.clone()), dict.find(input, &Words::default()));
+        assert_eq!(out, "東京都でプッシュ、30マイル毎時歩く");
+        assert_eq!(map.len(), out.chars().count());
+
+        let orig_chars: Vec<char> = input.chars().collect();
+        let slice = |(s, e): (usize, usize)| orig_chars[s..e].iter().collect::<String>();
+        assert_eq!(slice(map[0]), "東");
+        assert_eq!(slice(map[1]), "京");
+        assert_eq!(slice(map[2]), "都");
+        assert_eq!(slice(map[3]), "で");
+        for &r in &map[4..8] {
+            assert_eq!(slice(r), "PUSH");
+        }
+        assert_eq!(slice(map[8]), "、");
+        assert_eq!(slice(map[9]), "3");
+        assert_eq!(slice(map[10]), "0");
+        for &r in &map[11..16] {
+            assert_eq!(slice(r), "mph");
+        }
+        assert_eq!(slice(map[16]), "歩");
+        assert_eq!(slice(map[17]), "く");
+    }
+
+    #[test]
+    fn take_kana_mapped_tracks_ctc_and_span_ranges() {
+        let kana = [("フ", 0), ("カ", 0), ("ズ", 1), ("サ", 2), ("ン", 3)];
+        let (out, places, ranges) = take_kana_mapped(&kana, &[span(0, 2, "フカツ", Some(2))]);
+        assert_eq!(out, "フカツサン");
+        assert_eq!(places, vec![(0, 9)]);
+        assert_eq!(ranges, vec![(0, 2), (0, 2), (0, 2), (2, 3), (3, 4)]);
     }
 }

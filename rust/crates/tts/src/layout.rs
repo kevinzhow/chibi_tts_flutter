@@ -5,6 +5,10 @@ use chibi_core::gguf::Gguf;
 
 pub const ARCH: &str = "chibi-tts";
 pub const LAYOUT: u32 = 2;
+pub const LAYOUT_JA_L1_1: &str = "ja-l1-1";
+pub const LAYOUT_ZH_L1_1: &str = "zh-l1-1";
+pub const DEVOICE_V2: &str = "devoice-v2";
+pub const DEVOICE_NONE: &str = "none";
 
 pub fn key(name: &str) -> String {
     format!("{ARCH}.{name}")
@@ -32,11 +36,21 @@ pub fn tensors(encoder: usize, prosody: usize, acoustic: usize) -> Vec<String> {
 /// The input this runtime takes: js/frontend.js turns layer 1 into ids by this layout and devoicing rule, and the
 /// symbol classes in config.rs are this layout's.
 pub fn require_fixed(g: &Gguf) -> Result<(), String> {
-    for (name, want) in [("input.layout", "ja-l1-1"), ("input.devoice", "devoice-v2")] {
-        let got = g.str(&key(name))?;
-        if got != want {
-            return Err(format!("{} is {got}; this runtime reads {want}", key(name)));
-        }
+    let layout = g.str(&key("input.layout"))?;
+    let devoice = g.str(&key("input.devoice"))?;
+    match (layout, devoice) {
+        (LAYOUT_JA_L1_1, DEVOICE_V2) | (LAYOUT_ZH_L1_1, DEVOICE_NONE) => Ok(()),
+        (LAYOUT_JA_L1_1, got) => Err(format!(
+            "{} is {got}; layout {LAYOUT_JA_L1_1} requires {DEVOICE_V2}",
+            key("input.devoice")
+        )),
+        (LAYOUT_ZH_L1_1, got) => Err(format!(
+            "{} is {got}; layout {LAYOUT_ZH_L1_1} requires {DEVOICE_NONE}",
+            key("input.devoice")
+        )),
+        (got, _) => Err(format!(
+            "{} is {got}; this runtime reads {LAYOUT_JA_L1_1} or {LAYOUT_ZH_L1_1}",
+            key("input.layout")
+        )),
     }
-    Ok(())
 }

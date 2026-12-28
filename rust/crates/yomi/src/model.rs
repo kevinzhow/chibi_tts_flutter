@@ -19,7 +19,7 @@ use chibi_core::weights::Weights;
 
 use crate::layout;
 use crate::ops::softmax;
-use crate::words::{Answers, Span, split_moras, take_kana};
+use crate::words::{Answers, Span, split_moras, take_kana_mapped};
 
 const MARKS: [char; 4] = ['\'', '/', '_', '？'];
 
@@ -333,6 +333,12 @@ impl<'a> Model<'a> {
         self.stages(text, spans).map(|s| self.output(s))
     }
 
+    /// Like [`Model::read`], and also returns each mora's `(yomi_char_start, yomi_char_end)` character range in `text`.
+    pub fn read_with_alignment(&self, text: &str, spans: &[Span]) -> Result<(Output, Vec<(usize, usize)>), String> {
+        let (stages, alignment) = self.stages_with_alignment(text, spans)?;
+        Ok((self.output(stages), alignment))
+    }
+
     /// The readings put together from the stages, as text.py's assemble does.
     pub fn output(&self, s: Stages) -> Output {
         let (u, n_bound) = (s.moras.len(), self.boundary.outputs);
@@ -357,6 +363,10 @@ impl<'a> Model<'a> {
 
     /// What `read` computes before it puts the readings together.
     pub fn stages(&self, text: &str, spans: &[Span]) -> Result<Stages, String> {
+        self.stages_with_alignment(text, spans).map(|(s, _)| s)
+    }
+
+    fn stages_with_alignment(&self, text: &str, spans: &[Span]) -> Result<(Stages, Vec<(usize, usize)>), String> {
         let d = self.d;
         let chars: Vec<usize> = text.chars().map(|c| *self.chars.get(&c).unwrap_or(&self.unknown_char)).collect();
         let t = chars.len();
@@ -364,7 +374,7 @@ impl<'a> Model<'a> {
             return Err(format!("a sentence of {t} characters is longer than the model's {}", self.max_chars));
         }
         if t == 0 {
-            return Ok(Stages::default());
+            return Ok((Stages::default(), Vec::new()));
         }
         let emb = self.widen.inputs;
         let mut rows = vec![0f32; t * emb];
@@ -381,16 +391,26 @@ impl<'a> Model<'a> {
             layer.apply(&mut x, t, None);
         }
         let logits = self.kana_logits(&x, t);
-        let (reading, places) = take_kana(&self.ctc(&logits), spans);
+        let (reading, places, kana_char_ranges) = take_kana_mapped(&self.ctc(&logits), spans);
         let accents = spans.iter().map(|s| s.accent).collect();
         let moras = split_moras(&reading);
         let u = moras.len();
         if u > self.max_moras {
             return Err(format!("a reading of {u} morae is longer than the model's {}", self.max_moras));
         }
+        let mut mora_alignment = Vec::with_capacity(u);
+        let mut pos = 0;
+        for mora in &moras {
+            let n = mora.chars().count();
+            let slice = &kana_char_ranges[pos..pos + n];
+            let start = slice.iter().map(|r| r.0).min().unwrap_or(0);
+            let end = slice.iter().map(|r| r.1).max().unwrap_or(start);
+            mora_alignment.push((start, end));
+            pos += n;
+        }
         let mora_ids: Vec<usize> = moras.iter().map(|m| *self.moras.get(m).unwrap_or(&self.unknown_mora)).collect();
         let (fall, boundary, long) = if u == 0 { Default::default() } else { self.accent(&mora_ids, &x, t) };
-        Ok(Stages { chars, encoded: x, logits, reading, places, accents, moras, mora_ids, fall, boundary, long })
+        Ok((Stages { chars, encoded: x, logits, reading, places, accents, moras, mora_ids, fall, boundary, long }, mora_alignment))
     }
 
     /// The accent head's logits of falls, boundaries and long morae for the morae `ids`, attending to the characters'
