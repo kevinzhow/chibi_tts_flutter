@@ -103,10 +103,71 @@ void main() {
         ttsGgufPath: '/tmp/other.gguf',
         yomiGgufPath: '/tmp/yomi.gguf',
       );
+      const layer1Only = ChibiTtsModelPaths(ttsGgufPath: '/tmp/zh.gguf');
       expect(a, equals(b));
       expect(a.hashCode, equals(b.hashCode));
       expect(a, isNot(equals(c)));
+      expect(layer1Only.yomiGgufPath, isNull);
       expect(a.toString(), contains('/tmp/tts.gguf'));
+    });
+
+    test('ChibiTtsTimingSpan and ChibiTtsLayer1Span JSON round-trip and equality', () {
+      const timing = ChibiTtsTimingSpan(
+        utf16Start: 2,
+        utf16End: 5,
+        startMs: 120,
+        endMs: 460,
+        text: '今日は',
+      );
+      final timingJson = timing.toJson();
+      expect(
+        timingJson,
+        equals(<String, Object?>{
+          'utf16_start': 2,
+          'utf16_end': 5,
+          'start_ms': 120,
+          'end_ms': 460,
+          'text': '今日は',
+        }),
+      );
+      expect(ChibiTtsTimingSpan.fromJson(timingJson), equals(timing));
+      expect(
+        ChibiTtsTimingSpan.fromJson(timingJson).hashCode,
+        equals(timing.hashCode),
+      );
+      expect(timing.toString(), contains('今日は'));
+
+      const layer1Span = ChibiTtsLayer1Span(
+        symbolStart: 1,
+        symbolEnd: 5,
+        utf16Start: 0,
+        utf16End: 2,
+        text: '你好',
+      );
+      final l1Json = layer1Span.toJson();
+      expect(
+        l1Json,
+        equals(<String, Object?>{
+          'symbol_start': 1,
+          'symbol_end': 5,
+          'utf16_start': 0,
+          'utf16_end': 2,
+          'text': '你好',
+        }),
+      );
+      expect(ChibiTtsLayer1Span.fromJson(l1Json), equals(layer1Span));
+      expect(
+        ChibiTtsLayer1Span.fromJson(l1Json).hashCode,
+        equals(layer1Span.hashCode),
+      );
+      expect(layer1Span.toString(), contains('你好'));
+
+      final defaultResult = ChibiTtsSynthesisResult(
+        wavBytes: _makeSyntheticWav(sampleRate: 24000, sampleCount: 24000),
+        sampleRate: 24000,
+        duration: const Duration(seconds: 1),
+      );
+      expect(defaultResult.timings, isEmpty);
     });
 
     test('ChibiTtsException formats with and without error code', () {
@@ -370,5 +431,299 @@ void main() {
         expect(audioDurationMs, greaterThan(0));
       },
     );
+
+    test(
+      'synthesizes multi-sentence Japanese with exact, zero-drift UTF-16 timestamps',
+      () async {
+        const text =
+            '😀こんにちは、今日は2026年12月27日です。「１．５キロ歩いた！」と㈱テストのｶﾞｲﾄﾞが言った。';
+        const opts = ChibiTtsSynthesisOptions(voice: 'tsukuyomi', seed: 42);
+
+        final result = await worker!.synthesizeWithTimestamps(
+          text,
+          options: opts,
+        );
+        _assertValidPcm16MonoWav(result, expectedSampleRate: 24000);
+        expect(result.timings, isNotEmpty);
+
+        final totalMs = result.duration.inMilliseconds;
+        for (var i = 0; i < result.timings.length; i++) {
+          final span = result.timings[i];
+          expect(span.utf16Start, greaterThanOrEqualTo(0));
+          expect(span.utf16Start, lessThan(span.utf16End));
+          expect(span.utf16End, lessThanOrEqualTo(text.length));
+          expect(
+            text.substring(span.utf16Start, span.utf16End),
+            equals(span.text),
+          );
+          expect(span.startMs, lessThanOrEqualTo(span.endMs));
+          expect(span.endMs, lessThanOrEqualTo(totalMs + 10));
+          if (i > 0) {
+            final prev = result.timings[i - 1];
+            expect(prev.endMs, lessThanOrEqualTo(span.startMs));
+            expect(prev.utf16End, lessThanOrEqualTo(span.utf16Start));
+          }
+        }
+        expect(result.timings.last.endMs, lessThanOrEqualTo(totalMs));
+
+        final joined = result.timings.map((t) => t.text).join();
+        expect(joined, contains('今日'));
+        expect(joined, contains('2026年12月27日'));
+        expect(joined, contains('㈱'));
+        expect(joined, contains('ｶﾞ'));
+
+        const sentence1 = '😀こんにちは、今日は2026年12月27日です。';
+        final s1Result = await worker!.synthesizeWithTimestamps(
+          sentence1,
+          options: opts,
+        );
+        final firstS2 = result.timings.firstWhere(
+          (s) => s.utf16Start >= sentence1.length,
+        );
+        expect(
+          firstS2.startMs,
+          greaterThanOrEqualTo(s1Result.duration.inMilliseconds),
+        );
+
+        final syncEngine = ChibiTtsEngine.create(
+          paths,
+          libraryPath: effectiveLibPath,
+        );
+        try {
+          final syncResult = syncEngine.synthesizeWithTimestamps(
+            text,
+            options: opts,
+          );
+          expect(syncResult.timings, equals(result.timings));
+          expect(syncResult.duration, equals(result.duration));
+        } finally {
+          syncEngine.dispose();
+        }
+      },
+    );
+
+    test(
+      'synthesizes Japanese layer-1 symbols with caller-supplied spans',
+      () async {
+        const original = 'こんにちは';
+        const symbols = <String>[
+          '<bos>',
+          'k',
+          'o',
+          'N',
+          'n',
+          'i',
+          'ch',
+          'i',
+          'w',
+          'a',
+          '_',
+          '<eos>',
+        ];
+        const pitch = <int>[0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 0, 0];
+        const spans = <ChibiTtsLayer1Span>[
+          ChibiTtsLayer1Span(
+            symbolStart: 1,
+            symbolEnd: 10,
+            utf16Start: 0,
+            utf16End: 5,
+            text: 'こんにちは',
+          ),
+        ];
+
+        final result = await worker!.synthesizeLayer1WithTimestamps(
+          symbols,
+          pitch,
+          spans: spans,
+          options: const ChibiTtsSynthesisOptions(voice: 'tsukuyomi', seed: 1),
+        );
+        _assertValidPcm16MonoWav(result, expectedSampleRate: 24000);
+        expect(result.timings, hasLength(1));
+        final t = result.timings.single;
+        expect(original.substring(t.utf16Start, t.utf16End), equals('こんにちは'));
+        expect(t.startMs, greaterThan(0));
+        expect(t.endMs, greaterThan(t.startMs));
+        expect(t.endMs, lessThanOrEqualTo(result.duration.inMilliseconds));
+
+        await expectLater(
+          worker!.synthesizeLayer1WithTimestamps(
+            symbols,
+            pitch,
+            spans: const <ChibiTtsLayer1Span>[
+              ChibiTtsLayer1Span(
+                symbolStart: 5,
+                symbolEnd: 5,
+                utf16Start: 0,
+                utf16End: 1,
+                text: 'bad',
+              ),
+            ],
+          ),
+          throwsA(
+            isA<ChibiTtsException>().having((e) => e.code, 'code', equals(1)),
+          ),
+        );
+      },
+    );
   }, skip: skipReason);
+
+  final zhGguf = Platform.environment['CHIBI_TTS_TEST_ZH_GGUF'];
+  final zhSkipReason = (zhGguf == null || zhGguf.isEmpty)
+      ? 'Set CHIBI_TTS_TEST_ZH_GGUF (and optional CHIBI_TTS_TEST_LIB_PATH) to run real-model Mandarin zh-l1-1 tests.'
+      : null;
+
+  group('real-model Mandarin zh-l1-1 layer-1 timestamps (optional yomi)', () {
+    ChibiTtsWorker? zhWorker;
+
+    setUpAll(() async {
+      zhWorker = await ChibiTtsWorker.start(
+        ChibiTtsModelPaths(ttsGgufPath: zhGguf!),
+        libraryPath: effectiveLibPath,
+      );
+    });
+
+    tearDownAll(() async {
+      await zhWorker?.dispose();
+    });
+
+    test('loads without yomi and rejects raw text synthesis cleanly', () async {
+      expect(zhWorker!.sampleRate, equals(24000));
+      expect(zhWorker!.voices, contains('tsukuyomi_zh'));
+      await expectLater(
+        zhWorker!.synthesizeWithTimestamps(
+          'こんにちは',
+          options: const ChibiTtsSynthesisOptions(voice: 'tsukuyomi_zh'),
+        ),
+        throwsA(
+          isA<ChibiTtsException>().having((e) => e.code, 'code', equals(1)),
+        ),
+      );
+    });
+
+    test(
+      'synthesizes Mandarin zh-l1-1 with comma symbol, tone 5, and exact word timestamps',
+      () async {
+        const original = '你好，今天天气真好啊！';
+        const symbols = <String>[
+          '<bos>',
+          'n',
+          'i',
+          'h',
+          'ao',
+          ',',
+          'j',
+          'in',
+          't',
+          'ian',
+          '#1',
+          't',
+          'ian',
+          'q',
+          'i',
+          '#1',
+          'zh',
+          'en',
+          'h',
+          'ao',
+          'a',
+          '!',
+          '<eos>',
+        ];
+        const pitch = <int>[
+          0,
+          2,
+          2,
+          3,
+          3,
+          0,
+          1,
+          1,
+          1,
+          1,
+          0,
+          1,
+          1,
+          4,
+          4,
+          0,
+          1,
+          1,
+          3,
+          3,
+          5,
+          0,
+          0,
+        ];
+        const spans = <ChibiTtsLayer1Span>[
+          ChibiTtsLayer1Span(
+            symbolStart: 1,
+            symbolEnd: 5,
+            utf16Start: 0,
+            utf16End: 2,
+            text: '你好',
+          ),
+          ChibiTtsLayer1Span(
+            symbolStart: 6,
+            symbolEnd: 10,
+            utf16Start: 3,
+            utf16End: 5,
+            text: '今天',
+          ),
+          ChibiTtsLayer1Span(
+            symbolStart: 11,
+            symbolEnd: 15,
+            utf16Start: 5,
+            utf16End: 7,
+            text: '天气',
+          ),
+          ChibiTtsLayer1Span(
+            symbolStart: 16,
+            symbolEnd: 20,
+            utf16Start: 7,
+            utf16End: 9,
+            text: '真好',
+          ),
+          ChibiTtsLayer1Span(
+            symbolStart: 20,
+            symbolEnd: 21,
+            utf16Start: 9,
+            utf16End: 10,
+            text: '啊',
+          ),
+        ];
+
+        final result = await zhWorker!.synthesizeLayer1WithTimestamps(
+          symbols,
+          pitch,
+          spans: spans,
+          options: const ChibiTtsSynthesisOptions(
+            voice: 'tsukuyomi_zh',
+            seed: 42,
+          ),
+        );
+        _assertValidPcm16MonoWav(result, expectedSampleRate: 24000);
+        expect(result.timings, hasLength(spans.length));
+
+        final totalMs = result.duration.inMilliseconds;
+        for (var i = 0; i < result.timings.length; i++) {
+          final span = result.timings[i];
+          expect(
+            original.substring(span.utf16Start, span.utf16End),
+            equals(span.text),
+          );
+          expect(span.startMs, lessThan(span.endMs));
+          expect(span.endMs, lessThanOrEqualTo(totalMs));
+          if (i > 0) {
+            final prev = result.timings[i - 1];
+            expect(prev.endMs, lessThanOrEqualTo(span.startMs));
+            expect(prev.utf16End, lessThanOrEqualTo(span.utf16Start));
+          }
+        }
+        expect(
+          result.timings[1].startMs,
+          greaterThan(result.timings[0].endMs),
+        );
+      },
+    );
+  }, skip: zhSkipReason);
 }

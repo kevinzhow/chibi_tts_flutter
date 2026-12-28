@@ -19,6 +19,7 @@ enum {
     CHIBI_TTS_ERR_PANIC = 4
 };
 
+/* yomi_gguf_path may be NULL for layer-1-only mode (e.g. zh-l1-1). */
 ChibiTtsHandle* chibi_tts_create(
     const char* tts_gguf_path,
     const char* yomi_gguf_path,
@@ -49,6 +50,38 @@ int32_t chibi_tts_synthesize_layer1_wav(
     uint32_t seed,
     uint8_t** out_buf,
     size_t* out_len,
+    char** err_out
+);
+
+/* Caller frees *out_buf with chibi_tts_free_buffer and *out_timings_json with chibi_tts_free_string. */
+int32_t chibi_tts_synthesize_wav_with_timestamps(
+    const ChibiTtsHandle* handle,
+    const char* text_utf8,
+    const char* voice_utf8,
+    float speed,
+    float pitch_shift,
+    uint32_t seed,
+    uint8_t** out_buf,
+    size_t* out_len,
+    char** out_timings_json,
+    char** err_out
+);
+
+/* symbols_json_utf8 is a JSON array of symbol_count strings; spans_json_utf8 may be NULL or empty.
+ * Caller frees *out_buf with chibi_tts_free_buffer and *out_timings_json with chibi_tts_free_string. */
+int32_t chibi_tts_synthesize_layer1_with_timestamps(
+    const ChibiTtsHandle* handle,
+    const char* symbols_json_utf8,
+    const uint8_t* pitch_ptr,
+    size_t symbol_count,
+    const char* spans_json_utf8,
+    const char* voice_utf8,
+    float speed,
+    float pitch_shift,
+    uint32_t seed,
+    uint8_t** out_buf,
+    size_t* out_len,
+    char** out_timings_json,
     char** err_out
 );
 

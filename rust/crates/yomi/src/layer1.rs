@@ -109,6 +109,11 @@ pub struct Layer1 {
 
 /// Layer 1 of a sentence in NFKC, from its readings (as Model::read writes them) and whether each mora is long.
 pub fn layer1(text: &str, tokens: &str, longs: &[bool]) -> Result<Layer1, String> {
+    layer1_with_mora_spans(text, tokens, longs).map(|(layer, _)| layer)
+}
+
+/// Like [`layer1`], and also returns each mora's `(sym_start, sym_end)` range in `Layer1.symbols`.
+pub fn layer1_with_mora_spans(text: &str, tokens: &str, longs: &[bool]) -> Result<(Layer1, Vec<(usize, usize)>), String> {
     // Phrases as labels.analysis_of and to_layer1.odaka_ends split them.
     let mut phrases: Vec<(String, char)> = Vec::new();
     let mut current = String::new();
@@ -172,6 +177,7 @@ pub fn layer1(text: &str, tokens: &str, longs: &[bool]) -> Result<Layer1, String
     }
     let mut symbols = vec!["<bos>".to_string()];
     let mut pitch = vec![0u8];
+    let mut mora_symbol_ranges = Vec::with_capacity(spoken.len());
     let count = spoken.len();
     for (j, mora) in spoken.iter().enumerate() {
         let last_of_phrase = breaks[j].is_some() || j + 1 == count;
@@ -179,10 +185,13 @@ pub fn layer1(text: &str, tokens: &str, longs: &[bool]) -> Result<Layer1, String
         if falls_at_end[j] {
             value = 3;
         }
+        let sym_start = symbols.len();
         for p in mora {
             symbols.push(p.clone());
             pitch.push(value);
         }
+        let sym_end = symbols.len();
+        mora_symbol_ranges.push((sym_start, sym_end));
         if let Some(b) = breaks[j] {
             symbols.push(if b == '/' { "<sp>".into() } else { "_".into() });
             pitch.push(0);
@@ -197,5 +206,27 @@ pub fn layer1(text: &str, tokens: &str, longs: &[bool]) -> Result<Layer1, String
     }
     symbols.push("<eos>".into());
     pitch.push(0);
-    Ok(Layer1 { symbols, pitch })
+    Ok((Layer1 { symbols, pitch }, mora_symbol_ranges))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer1_with_mora_spans_matches_symbols() {
+        let (l1, spans) = layer1_with_mora_spans("今日は。", "キョ'ウワ", &[false, false, false]).unwrap();
+        let plain = layer1("今日は。", "キョ'ウワ", &[false, false, false]).unwrap();
+        assert_eq!(l1.symbols, plain.symbols);
+        assert_eq!(l1.pitch, plain.pitch);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(&l1.symbols[spans[0].0..spans[0].1], &["ky", "o"]);
+        assert_eq!(&l1.symbols[spans[1].0..spans[1].1], &["u"]);
+        assert_eq!(&l1.symbols[spans[2].0..spans[2].1], &["w", "a"]);
+
+        let (l1b, spans_b) = layer1_with_mora_spans("今日、東京。", "キョ'ウ/トーキョー", &[false, false, false, false, false, false]).unwrap();
+        assert_eq!(spans_b.len(), 6);
+        assert_eq!(l1b.symbols[spans_b[1].1], "<sp>");
+        assert_eq!(spans_b[2].0, spans_b[1].1 + 1);
+    }
 }
