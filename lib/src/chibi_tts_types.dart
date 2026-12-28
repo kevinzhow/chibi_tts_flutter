@@ -7,15 +7,17 @@ import 'package:meta/meta.dart';
 final class ChibiTtsModelPaths {
   const ChibiTtsModelPaths({
     required this.ttsGgufPath,
-    required this.yomiGgufPath,
+    this.yomiGgufPath,
     this.wordsTsvPath,
   });
 
   /// Path to the `chibi-tts` GGUF voice model (e.g. `chibi-tts-tsukuyomi-int8.gguf`).
   final String ttsGgufPath;
 
-  /// Path to the `chibi-yomi` GGUF reading & accent model (e.g. `chibi-yomi-int4.gguf`).
-  final String yomiGgufPath;
+  /// Optional path to the `chibi-yomi` GGUF reading & accent model (e.g. `chibi-yomi-int4.gguf`).
+  ///
+  /// May be `null` for layer-1-only synthesis (such as Mandarin `zh-l1-1` models).
+  final String? yomiGgufPath;
 
   /// Optional path to a `chibi-yomi` TSV dictionary (`words.tsv`).
   final String? wordsTsvPath;
@@ -93,6 +95,135 @@ final class ChibiTtsException implements Exception {
       : 'ChibiTtsException(code: $code): $message';
 }
 
+/// Frame-accurate timestamp mapped to UTF-16 code-unit offsets in the original text.
+@immutable
+final class ChibiTtsTimingSpan {
+  const ChibiTtsTimingSpan({
+    required this.utf16Start,
+    required this.utf16End,
+    required this.startMs,
+    required this.endMs,
+    required this.text,
+  });
+
+  factory ChibiTtsTimingSpan.fromJson(Map<String, Object?> json) {
+    return ChibiTtsTimingSpan(
+      utf16Start: ((json['utf16_start'] ?? json['utf16Start'])! as num).toInt(),
+      utf16End: ((json['utf16_end'] ?? json['utf16End'])! as num).toInt(),
+      startMs: ((json['start_ms'] ?? json['startMs'])! as num).toInt(),
+      endMs: ((json['end_ms'] ?? json['endMs'])! as num).toInt(),
+      text: json['text']! as String,
+    );
+  }
+
+  /// Inclusive UTF-16 code-unit start offset in the caller's original string.
+  final int utf16Start;
+
+  /// Exclusive UTF-16 code-unit end offset in the caller's original string.
+  final int utf16End;
+
+  /// Inclusive audio start time in milliseconds.
+  final int startMs;
+
+  /// Exclusive audio end time in milliseconds.
+  final int endMs;
+
+  /// Exact slice of the caller's original string for `[utf16Start, utf16End)`.
+  final String text;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'utf16_start': utf16Start,
+    'utf16_end': utf16End,
+    'start_ms': startMs,
+    'end_ms': endMs,
+    'text': text,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChibiTtsTimingSpan &&
+          other.utf16Start == utf16Start &&
+          other.utf16End == utf16End &&
+          other.startMs == startMs &&
+          other.endMs == endMs &&
+          other.text == text;
+
+  @override
+  int get hashCode => Object.hash(utf16Start, utf16End, startMs, endMs, text);
+
+  @override
+  String toString() =>
+      'ChibiTtsTimingSpan(utf16Start: $utf16Start, utf16End: $utf16End, '
+      'startMs: $startMs, endMs: $endMs, text: $text)';
+}
+
+/// Caller-supplied mapping from a contiguous layer-1 symbol range `[symbolStart, symbolEnd)`
+/// to UTF-16 code-unit offsets `[utf16Start, utf16End)` in the caller's original text.
+@immutable
+final class ChibiTtsLayer1Span {
+  const ChibiTtsLayer1Span({
+    required this.symbolStart,
+    required this.symbolEnd,
+    required this.utf16Start,
+    required this.utf16End,
+    required this.text,
+  });
+
+  factory ChibiTtsLayer1Span.fromJson(Map<String, Object?> json) {
+    return ChibiTtsLayer1Span(
+      symbolStart: ((json['symbol_start'] ?? json['symbolStart'])! as num)
+          .toInt(),
+      symbolEnd: ((json['symbol_end'] ?? json['symbolEnd'])! as num).toInt(),
+      utf16Start: ((json['utf16_start'] ?? json['utf16Start'])! as num).toInt(),
+      utf16End: ((json['utf16_end'] ?? json['utf16End'])! as num).toInt(),
+      text: json['text']! as String,
+    );
+  }
+
+  /// Inclusive index into the layer-1 `symbols` list.
+  final int symbolStart;
+
+  /// Exclusive index into the layer-1 `symbols` list.
+  final int symbolEnd;
+
+  /// Inclusive UTF-16 code-unit start offset in the caller's original string.
+  final int utf16Start;
+
+  /// Exclusive UTF-16 code-unit end offset in the caller's original string.
+  final int utf16End;
+
+  /// Text slice associated with this span.
+  final String text;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'symbol_start': symbolStart,
+    'symbol_end': symbolEnd,
+    'utf16_start': utf16Start,
+    'utf16_end': utf16End,
+    'text': text,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChibiTtsLayer1Span &&
+          other.symbolStart == symbolStart &&
+          other.symbolEnd == symbolEnd &&
+          other.utf16Start == utf16Start &&
+          other.utf16End == utf16End &&
+          other.text == text;
+
+  @override
+  int get hashCode =>
+      Object.hash(symbolStart, symbolEnd, utf16Start, utf16End, text);
+
+  @override
+  String toString() =>
+      'ChibiTtsLayer1Span(symbolStart: $symbolStart, symbolEnd: $symbolEnd, '
+      'utf16Start: $utf16Start, utf16End: $utf16End, text: $text)';
+}
+
 /// Synthesized PCM_16 mono WAV output and metadata.
 @immutable
 final class ChibiTtsSynthesisResult {
@@ -100,6 +231,7 @@ final class ChibiTtsSynthesisResult {
     required this.wavBytes,
     required this.sampleRate,
     required this.duration,
+    this.timings = const <ChibiTtsTimingSpan>[],
   });
 
   /// Complete 44-byte RIFF PCM_16 mono WAV bytes.
@@ -110,6 +242,9 @@ final class ChibiTtsSynthesisResult {
 
   /// Playback duration derived from PCM payload length and sample rate.
   final Duration duration;
+
+  /// Frame-accurate UTF-16 timing spans when synthesized with timestamps.
+  final List<ChibiTtsTimingSpan> timings;
 }
 
 /// Computes playback duration from a standard 44-byte PCM_16 mono RIFF WAV buffer.

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -28,7 +29,9 @@ final class ChibiTtsEngine {
 
     return using((arena) {
       final ttsPtr = paths.ttsGgufPath.toNativeUtf8(allocator: arena);
-      final yomiPtr = paths.yomiGgufPath.toNativeUtf8(allocator: arena);
+      final yomiPtr = paths.yomiGgufPath != null
+          ? paths.yomiGgufPath!.toNativeUtf8(allocator: arena)
+          : nullptr;
       final wordsPtr = paths.wordsTsvPath != null
           ? paths.wordsTsvPath!.toNativeUtf8(allocator: arena)
           : nullptr;
@@ -167,6 +170,123 @@ final class ChibiTtsEngine {
     });
   }
 
+  /// Synthesizes Japanese [text] into WAV audio paired with frame-accurate UTF-16 timing spans.
+  ChibiTtsSynthesisResult synthesizeWithTimestamps(
+    String text, {
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(),
+  }) {
+    _ensureOpen();
+    return using((arena) {
+      final textPtr = text.toNativeUtf8(allocator: arena);
+      final voicePtr = options.voice.isEmpty
+          ? nullptr
+          : options.voice.toNativeUtf8(allocator: arena);
+      final outBuf = arena<Pointer<Uint8>>()..value = nullptr;
+      final outLen = arena<Size>()..value = 0;
+      final outTimingsJson = arena<Pointer<Utf8>>()..value = nullptr;
+      final errOut = arena<Pointer<Utf8>>()..value = nullptr;
+
+      final rc = _bindings.synthesizeWavWithTimestamps(
+        _handle,
+        textPtr,
+        voicePtr,
+        options.speed,
+        options.pitchShift,
+        options.seed,
+        outBuf,
+        outLen,
+        outTimingsJson,
+        errOut,
+      );
+
+      if (rc != 0) {
+        final message = _takeErrorMessage(_bindings, errOut.value);
+        throw ChibiTtsException(message, code: rc);
+      }
+
+      return _copyWavAndTimingsResult(
+        outBuf.value,
+        outLen.value,
+        outTimingsJson.value,
+      );
+    });
+  }
+
+  /// Synthesizes pre-tokenized layer-1 [symbols] and [pitch] marks into WAV audio paired with
+  /// frame-accurate UTF-16 timing spans for caller-supplied [spans].
+  ///
+  /// Supports both `ja-l1-1` and `zh-l1-1` (including `,` symbols and `pitch` values `0..5`).
+  ChibiTtsSynthesisResult synthesizeLayer1WithTimestamps(
+    List<String> symbols,
+    List<int> pitch, {
+    List<ChibiTtsLayer1Span> spans = const <ChibiTtsLayer1Span>[],
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(),
+  }) {
+    _ensureOpen();
+    if (symbols.isEmpty) {
+      throw const ChibiTtsException('symbols must not be empty', code: 1);
+    }
+    if (symbols.length != pitch.length) {
+      throw ChibiTtsException(
+        'symbols (${symbols.length}) and pitch (${pitch.length}) must have the same length',
+        code: 1,
+      );
+    }
+    return using((arena) {
+      final symbolsJsonPtr = jsonEncode(symbols).toNativeUtf8(allocator: arena);
+      final pitchPtr = arena<Uint8>(pitch.length);
+      for (var i = 0; i < pitch.length; i++) {
+        final value = pitch[i];
+        if (value < 0 || value > 255) {
+          throw ChibiTtsException(
+            'pitch[$i]=$value is out of byte range 0..255',
+            code: 1,
+          );
+        }
+        pitchPtr[i] = value;
+      }
+      final spansJsonPtr = spans.isEmpty
+          ? nullptr
+          : jsonEncode(
+              spans.map((s) => s.toJson()).toList(growable: false),
+            ).toNativeUtf8(allocator: arena);
+      final voicePtr = options.voice.isEmpty
+          ? nullptr
+          : options.voice.toNativeUtf8(allocator: arena);
+      final outBuf = arena<Pointer<Uint8>>()..value = nullptr;
+      final outLen = arena<Size>()..value = 0;
+      final outTimingsJson = arena<Pointer<Utf8>>()..value = nullptr;
+      final errOut = arena<Pointer<Utf8>>()..value = nullptr;
+
+      final rc = _bindings.synthesizeLayer1WithTimestamps(
+        _handle,
+        symbolsJsonPtr,
+        pitchPtr,
+        symbols.length,
+        spansJsonPtr,
+        voicePtr,
+        options.speed,
+        options.pitchShift,
+        options.seed,
+        outBuf,
+        outLen,
+        outTimingsJson,
+        errOut,
+      );
+
+      if (rc != 0) {
+        final message = _takeErrorMessage(_bindings, errOut.value);
+        throw ChibiTtsException(message, code: rc);
+      }
+
+      return _copyWavAndTimingsResult(
+        outBuf.value,
+        outLen.value,
+        outTimingsJson.value,
+      );
+    });
+  }
+
   /// Releases the native engine and its owned model buffers. Safe to call multiple times.
   void dispose() {
     final handle = _handle;
@@ -202,6 +322,51 @@ final class ChibiTtsEngine {
       );
     } finally {
       _bindings.freeBuffer(ptr, len);
+    }
+  }
+
+  ChibiTtsSynthesisResult _copyWavAndTimingsResult(
+    Pointer<Uint8> ptr,
+    int len,
+    Pointer<Utf8> timingsJsonPtr,
+  ) {
+    try {
+      if (ptr == nullptr || len <= 0) {
+        throw const ChibiTtsException(
+          'Native synthesis returned an empty buffer',
+        );
+      }
+      final wavBytes = Uint8List.fromList(ptr.asTypedList(len));
+      final duration = parseWavDuration(
+        wavBytes,
+        fallbackSampleRate: sampleRate,
+      );
+      final List<ChibiTtsTimingSpan> timings;
+      if (timingsJsonPtr == nullptr) {
+        timings = const <ChibiTtsTimingSpan>[];
+      } else {
+        final rawJson = timingsJsonPtr.toDartString();
+        final decoded = jsonDecode(rawJson) as List<Object?>;
+        timings = List<ChibiTtsTimingSpan>.unmodifiable(
+          decoded.map(
+            (entry) =>
+                ChibiTtsTimingSpan.fromJson(entry! as Map<String, Object?>),
+          ),
+        );
+      }
+      return ChibiTtsSynthesisResult(
+        wavBytes: wavBytes,
+        sampleRate: sampleRate,
+        duration: duration,
+        timings: timings,
+      );
+    } finally {
+      if (ptr != nullptr && len > 0) {
+        _bindings.freeBuffer(ptr, len);
+      }
+      if (timingsJsonPtr != nullptr) {
+        _bindings.freeString(timingsJsonPtr);
+      }
     }
   }
 
@@ -396,6 +561,55 @@ final class ChibiTtsWorker {
     return (await completer.future) as ChibiTtsSynthesisResult;
   }
 
+  /// Synthesizes Japanese [text] with frame-accurate UTF-16 timing spans on the background isolate.
+  Future<ChibiTtsSynthesisResult> synthesizeWithTimestamps(
+    String text, {
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(),
+  }) async {
+    _ensureOpen();
+    final id = _nextRequestId++;
+    final completer = Completer<Object?>();
+    _pending[id] = completer;
+    _commandPort.send(
+      _SynthesizeTextWithTimestampsRequest(
+        id: id,
+        text: text,
+        voice: options.voice,
+        speed: options.speed,
+        pitchShift: options.pitchShift,
+        seed: options.seed,
+      ),
+    );
+    return (await completer.future) as ChibiTtsSynthesisResult;
+  }
+
+  /// Synthesizes pre-tokenized layer-1 [symbols] and [pitch] marks with caller-supplied [spans]
+  /// on the background isolate.
+  Future<ChibiTtsSynthesisResult> synthesizeLayer1WithTimestamps(
+    List<String> symbols,
+    List<int> pitch, {
+    List<ChibiTtsLayer1Span> spans = const <ChibiTtsLayer1Span>[],
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(),
+  }) async {
+    _ensureOpen();
+    final id = _nextRequestId++;
+    final completer = Completer<Object?>();
+    _pending[id] = completer;
+    _commandPort.send(
+      _SynthesizeLayer1WithTimestampsRequest(
+        id: id,
+        symbols: List<String>.of(symbols),
+        pitch: List<int>.of(pitch),
+        spansJson: spans.map((s) => s.toJson()).toList(growable: false),
+        voice: options.voice,
+        speed: options.speed,
+        pitchShift: options.pitchShift,
+        seed: options.seed,
+      ),
+    );
+    return (await completer.future) as ChibiTtsSynthesisResult;
+  }
+
   /// Destroys the native handle and terminates the worker isolate cleanly. Safe to call multiple times.
   Future<void> dispose() {
     final existing = _disposeFuture;
@@ -438,11 +652,17 @@ final class ChibiTtsWorker {
         return;
       }
       final wavBytes = message.wavTransfer.materialize().asUint8List();
+      final timings = message.timingsJson == null
+          ? const <ChibiTtsTimingSpan>[]
+          : List<ChibiTtsTimingSpan>.unmodifiable(
+              message.timingsJson!.map(ChibiTtsTimingSpan.fromJson),
+            );
       completer.complete(
         ChibiTtsSynthesisResult(
           wavBytes: wavBytes,
           sampleRate: message.sampleRate,
           duration: Duration(microseconds: message.durationMicros),
+          timings: timings,
         ),
       );
       return;
@@ -499,7 +719,7 @@ final class _WorkerInit {
 
   final SendPort replyPort;
   final String ttsGgufPath;
-  final String yomiGgufPath;
+  final String? yomiGgufPath;
   final String? wordsTsvPath;
   final String? libraryPath;
 }
@@ -567,6 +787,46 @@ final class _SynthesizeLayer1Request {
   final int seed;
 }
 
+final class _SynthesizeTextWithTimestampsRequest {
+  const _SynthesizeTextWithTimestampsRequest({
+    required this.id,
+    required this.text,
+    required this.voice,
+    required this.speed,
+    required this.pitchShift,
+    required this.seed,
+  });
+
+  final int id;
+  final String text;
+  final String voice;
+  final double speed;
+  final double pitchShift;
+  final int seed;
+}
+
+final class _SynthesizeLayer1WithTimestampsRequest {
+  const _SynthesizeLayer1WithTimestampsRequest({
+    required this.id,
+    required this.symbols,
+    required this.pitch,
+    required this.spansJson,
+    required this.voice,
+    required this.speed,
+    required this.pitchShift,
+    required this.seed,
+  });
+
+  final int id;
+  final List<String> symbols;
+  final List<int> pitch;
+  final List<Map<String, Object?>> spansJson;
+  final String voice;
+  final double speed;
+  final double pitchShift;
+  final int seed;
+}
+
 final class _ShutdownRequest {
   const _ShutdownRequest({required this.id});
 
@@ -579,12 +839,14 @@ final class _SynthesisSuccessReply {
     required this.wavTransfer,
     required this.sampleRate,
     required this.durationMicros,
+    this.timingsJson,
   });
 
   final int id;
   final TransferableTypedData wavTransfer;
   final int sampleRate;
   final int durationMicros;
+  final List<Map<String, Object?>>? timingsJson;
 }
 
 final class _RequestErrorReply {
@@ -694,6 +956,83 @@ void _workerMain(_WorkerInit init) {
             ]),
             sampleRate: result.sampleRate,
             durationMicros: result.duration.inMicroseconds,
+          ),
+        );
+      } on ChibiTtsException catch (e) {
+        responsePort?.send(
+          _RequestErrorReply(id: message.id, message: e.message, code: e.code),
+        );
+      } catch (e) {
+        responsePort?.send(
+          _RequestErrorReply(id: message.id, message: e.toString()),
+        );
+      }
+      return;
+    }
+
+    if (message is _SynthesizeTextWithTimestampsRequest) {
+      try {
+        final result = engine.synthesizeWithTimestamps(
+          message.text,
+          options: ChibiTtsSynthesisOptions(
+            voice: message.voice,
+            speed: message.speed,
+            pitchShift: message.pitchShift,
+            seed: message.seed,
+          ),
+        );
+        responsePort?.send(
+          _SynthesisSuccessReply(
+            id: message.id,
+            wavTransfer: TransferableTypedData.fromList(<Uint8List>[
+              result.wavBytes,
+            ]),
+            sampleRate: result.sampleRate,
+            durationMicros: result.duration.inMicroseconds,
+            timingsJson: result.timings
+                .map((t) => t.toJson())
+                .toList(growable: false),
+          ),
+        );
+      } on ChibiTtsException catch (e) {
+        responsePort?.send(
+          _RequestErrorReply(id: message.id, message: e.message, code: e.code),
+        );
+      } catch (e) {
+        responsePort?.send(
+          _RequestErrorReply(id: message.id, message: e.toString()),
+        );
+      }
+      return;
+    }
+
+    if (message is _SynthesizeLayer1WithTimestampsRequest) {
+      try {
+        final spans = message.spansJson
+            .map(ChibiTtsLayer1Span.fromJson)
+            .toList(growable: false);
+        final result = engine.synthesizeLayer1WithTimestamps(
+          message.symbols,
+          message.pitch,
+          spans: spans,
+          options: ChibiTtsSynthesisOptions(
+            voice: message.voice,
+            speed: message.speed,
+            pitchShift: message.pitchShift,
+            seed: message.seed,
+          ),
+        );
+        responsePort?.send(
+          _SynthesisSuccessReply(
+            id: message.id,
+            wavTransfer: TransferableTypedData.fromList(<Uint8List>[
+              result.wavBytes,
+            ]),
+            sampleRate: result.sampleRate,
+            durationMicros: result.duration.inMicroseconds,
+            timingsJson: result.timings
+                .map((t) => t.toJson())
+                .toList(growable: false),
           ),
         );
       } on ChibiTtsException catch (e) {

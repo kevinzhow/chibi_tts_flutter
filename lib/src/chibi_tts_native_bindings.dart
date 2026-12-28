@@ -77,6 +77,66 @@ external int _nativeSynthesizeLayer1Wav(
   Pointer<Pointer<Utf8>> errOut,
 );
 
+@Native<
+  Int32 Function(
+    Pointer<ChibiTtsHandle>,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Float,
+    Float,
+    Uint32,
+    Pointer<Pointer<Uint8>>,
+    Pointer<Size>,
+    Pointer<Pointer<Utf8>>,
+    Pointer<Pointer<Utf8>>,
+  )
+>(symbol: 'chibi_tts_synthesize_wav_with_timestamps', assetId: _assetId)
+external int _nativeSynthesizeWavWithTimestamps(
+  Pointer<ChibiTtsHandle> handle,
+  Pointer<Utf8> textUtf8,
+  Pointer<Utf8> voiceUtf8,
+  double speed,
+  double pitchShift,
+  int seed,
+  Pointer<Pointer<Uint8>> outBuf,
+  Pointer<Size> outLen,
+  Pointer<Pointer<Utf8>> outTimingsJson,
+  Pointer<Pointer<Utf8>> errOut,
+);
+
+@Native<
+  Int32 Function(
+    Pointer<ChibiTtsHandle>,
+    Pointer<Utf8>,
+    Pointer<Uint8>,
+    Size,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Float,
+    Float,
+    Uint32,
+    Pointer<Pointer<Uint8>>,
+    Pointer<Size>,
+    Pointer<Pointer<Utf8>>,
+    Pointer<Pointer<Utf8>>,
+  )
+>(symbol: 'chibi_tts_synthesize_layer1_with_timestamps', assetId: _assetId)
+external int _nativeSynthesizeLayer1WithTimestamps(
+  Pointer<ChibiTtsHandle> handle,
+  Pointer<Utf8> symbolsJsonUtf8,
+  Pointer<Uint8> pitchPtr,
+  int symbolCount,
+  Pointer<Utf8> spansJsonUtf8,
+  Pointer<Utf8> voiceUtf8,
+  double speed,
+  double pitchShift,
+  int seed,
+  Pointer<Pointer<Uint8>> outBuf,
+  Pointer<Size> outLen,
+  Pointer<Pointer<Utf8>> outTimingsJson,
+  Pointer<Pointer<Utf8>> errOut,
+);
+
 @Native<Int32 Function(Pointer<ChibiTtsHandle>)>(
   symbol: 'chibi_tts_sample_rate',
   assetId: _assetId,
@@ -176,6 +236,62 @@ typedef _SynthesizeLayer1WavDart = int Function(
   Pointer<Pointer<Utf8>>,
 );
 
+typedef _SynthesizeWavWithTimestampsNative = Int32 Function(
+  Pointer<ChibiTtsHandle>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Float,
+  Float,
+  Uint32,
+  Pointer<Pointer<Uint8>>,
+  Pointer<Size>,
+  Pointer<Pointer<Utf8>>,
+  Pointer<Pointer<Utf8>>,
+);
+typedef _SynthesizeWavWithTimestampsDart = int Function(
+  Pointer<ChibiTtsHandle>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  double,
+  double,
+  int,
+  Pointer<Pointer<Uint8>>,
+  Pointer<Size>,
+  Pointer<Pointer<Utf8>>,
+  Pointer<Pointer<Utf8>>,
+);
+
+typedef _SynthesizeLayer1WithTimestampsNative = Int32 Function(
+  Pointer<ChibiTtsHandle>,
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  Size,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Float,
+  Float,
+  Uint32,
+  Pointer<Pointer<Uint8>>,
+  Pointer<Size>,
+  Pointer<Pointer<Utf8>>,
+  Pointer<Pointer<Utf8>>,
+);
+typedef _SynthesizeLayer1WithTimestampsDart = int Function(
+  Pointer<ChibiTtsHandle>,
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  int,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  double,
+  double,
+  int,
+  Pointer<Pointer<Uint8>>,
+  Pointer<Size>,
+  Pointer<Pointer<Utf8>>,
+  Pointer<Pointer<Utf8>>,
+);
+
 typedef _SampleRateNative = Int32 Function(Pointer<ChibiTtsHandle>);
 typedef _SampleRateDart = int Function(Pointer<ChibiTtsHandle>);
 
@@ -226,6 +342,35 @@ abstract interface class ChibiTtsBindings {
     int seed,
     Pointer<Pointer<Uint8>> outBuf,
     Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> errOut,
+  );
+
+  int synthesizeWavWithTimestamps(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> textUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> outTimingsJson,
+    Pointer<Pointer<Utf8>> errOut,
+  );
+
+  int synthesizeLayer1WithTimestamps(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> symbolsJsonUtf8,
+    Pointer<Uint8> pitchPtr,
+    int symbolCount,
+    Pointer<Utf8> spansJsonUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> outTimingsJson,
     Pointer<Pointer<Utf8>> errOut,
   );
 
@@ -305,6 +450,62 @@ final class ChibiTtsNativeAssetBindings implements ChibiTtsBindings {
   );
 
   @override
+  int synthesizeWavWithTimestamps(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> textUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> outTimingsJson,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _nativeSynthesizeWavWithTimestamps(
+    handle,
+    textUtf8,
+    voiceUtf8,
+    speed,
+    pitchShift,
+    seed,
+    outBuf,
+    outLen,
+    outTimingsJson,
+    errOut,
+  );
+
+  @override
+  int synthesizeLayer1WithTimestamps(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> symbolsJsonUtf8,
+    Pointer<Uint8> pitchPtr,
+    int symbolCount,
+    Pointer<Utf8> spansJsonUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> outTimingsJson,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _nativeSynthesizeLayer1WithTimestamps(
+    handle,
+    symbolsJsonUtf8,
+    pitchPtr,
+    symbolCount,
+    spansJsonUtf8,
+    voiceUtf8,
+    speed,
+    pitchShift,
+    seed,
+    outBuf,
+    outLen,
+    outTimingsJson,
+    errOut,
+  );
+
+  @override
   int sampleRate(Pointer<ChibiTtsHandle> handle) => _nativeSampleRate(handle);
 
   @override
@@ -338,6 +539,16 @@ final class ChibiTtsDynamicLibraryBindings implements ChibiTtsBindings {
           .lookupFunction<_SynthesizeLayer1WavNative, _SynthesizeLayer1WavDart>(
             'chibi_tts_synthesize_layer1_wav',
           ),
+      _synthesizeWavWithTimestamps = library
+          .lookupFunction<
+            _SynthesizeWavWithTimestampsNative,
+            _SynthesizeWavWithTimestampsDart
+          >('chibi_tts_synthesize_wav_with_timestamps'),
+      _synthesizeLayer1WithTimestamps = library
+          .lookupFunction<
+            _SynthesizeLayer1WithTimestampsNative,
+            _SynthesizeLayer1WithTimestampsDart
+          >('chibi_tts_synthesize_layer1_with_timestamps'),
       _sampleRate = library.lookupFunction<_SampleRateNative, _SampleRateDart>(
         'chibi_tts_sample_rate',
       ),
@@ -363,6 +574,8 @@ final class ChibiTtsDynamicLibraryBindings implements ChibiTtsBindings {
   final _CreateDart _create;
   final _SynthesizeWavDart _synthesizeWav;
   final _SynthesizeLayer1WavDart _synthesizeLayer1Wav;
+  final _SynthesizeWavWithTimestampsDart _synthesizeWavWithTimestamps;
+  final _SynthesizeLayer1WithTimestampsDart _synthesizeLayer1WithTimestamps;
   final _SampleRateDart _sampleRate;
   final _VoicesCsvDart _voicesCsv;
   final _FreeBufferDart _freeBuffer;
@@ -425,6 +638,62 @@ final class ChibiTtsDynamicLibraryBindings implements ChibiTtsBindings {
     seed,
     outBuf,
     outLen,
+    errOut,
+  );
+
+  @override
+  int synthesizeWavWithTimestamps(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> textUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> outTimingsJson,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _synthesizeWavWithTimestamps(
+    handle,
+    textUtf8,
+    voiceUtf8,
+    speed,
+    pitchShift,
+    seed,
+    outBuf,
+    outLen,
+    outTimingsJson,
+    errOut,
+  );
+
+  @override
+  int synthesizeLayer1WithTimestamps(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> symbolsJsonUtf8,
+    Pointer<Uint8> pitchPtr,
+    int symbolCount,
+    Pointer<Utf8> spansJsonUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> outTimingsJson,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _synthesizeLayer1WithTimestamps(
+    handle,
+    symbolsJsonUtf8,
+    pitchPtr,
+    symbolCount,
+    spansJsonUtf8,
+    voiceUtf8,
+    speed,
+    pitchShift,
+    seed,
+    outBuf,
+    outLen,
+    outTimingsJson,
     errOut,
   );
 

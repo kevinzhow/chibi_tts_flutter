@@ -40,6 +40,26 @@ final class ChibiTtsEngine {
     );
   }
 
+  ChibiTtsSynthesisResult synthesizeWithTimestamps(
+    String text, {
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(),
+  }) {
+    throw UnsupportedError(
+      'chibi_tts_flutter is only supported on native platforms.',
+    );
+  }
+
+  ChibiTtsSynthesisResult synthesizeLayer1WithTimestamps(
+    List<String> symbols,
+    List<int> pitch, {
+    List<ChibiTtsLayer1Span> spans = const <ChibiTtsLayer1Span>[],
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(),
+  }) {
+    throw UnsupportedError(
+      'chibi_tts_flutter is only supported on native platforms.',
+    );
+  }
+
   void dispose() {}
 }
 
@@ -76,6 +96,26 @@ final class ChibiTtsWorker {
   Future<ChibiTtsSynthesisResult> synthesizeLayer1Wav(
     List<String> symbols,
     List<int> pitch, {
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(),
+  }) async {
+    throw UnsupportedError(
+      'chibi_tts_flutter is only supported on native platforms.',
+    );
+  }
+
+  Future<ChibiTtsSynthesisResult> synthesizeWithTimestamps(
+    String text, {
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(),
+  }) async {
+    throw UnsupportedError(
+      'chibi_tts_flutter is only supported on native platforms.',
+    );
+  }
+
+  Future<ChibiTtsSynthesisResult> synthesizeLayer1WithTimestamps(
+    List<String> symbols,
+    List<int> pitch, {
+    List<ChibiTtsLayer1Span> spans = const <ChibiTtsLayer1Span>[],
     ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(),
   }) async {
     throw UnsupportedError(
