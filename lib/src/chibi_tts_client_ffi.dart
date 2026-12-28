@@ -43,24 +43,62 @@ final class ChibiTtsEngine {
         throw ChibiTtsException(message, code: 2);
       }
 
-      final sampleRate = bindings.sampleRate(handle);
-      final voicesPtr = bindings.voicesCsv(handle);
-      final List<String> voices;
-      if (voicesPtr == nullptr) {
-        voices = const <String>[];
-      } else {
-        try {
-          final csv = voicesPtr.toDartString();
-          voices = csv.isEmpty
-              ? const <String>[]
-              : List<String>.unmodifiable(csv.split(','));
-        } finally {
-          bindings.freeString(voicesPtr);
-        }
+      return _fromHandle(bindings, handle);
+    });
+  }
+
+  /// Loads a Mandarin (`zh-l1-1`) TTS GGUF model with an optional `mili-yomi-zh`
+  /// neural polyphone and prosody GGUF model.
+  ///
+  /// When [miliYomiZhGgufPath] is null, runs the rule-only Mandarin frontend.
+  /// When [libraryPath] is null, resolves symbols via Dart Native Assets (`@Native`).
+  factory ChibiTtsEngine.createMandarin({
+    required String ttsGgufPath,
+    String? miliYomiZhGgufPath,
+    String? libraryPath,
+  }) {
+    final ChibiTtsBindings bindings = libraryPath == null
+        ? const ChibiTtsNativeAssetBindings()
+        : ChibiTtsDynamicLibraryBindings.open(libraryPath);
+
+    return using((arena) {
+      final ttsPtr = ttsGgufPath.toNativeUtf8(allocator: arena);
+      final yomiZhPtr = miliYomiZhGgufPath != null
+          ? miliYomiZhGgufPath.toNativeUtf8(allocator: arena)
+          : nullptr;
+      final errOut = arena<Pointer<Utf8>>()..value = nullptr;
+
+      final handle = bindings.createMandarin(ttsPtr, yomiZhPtr, errOut);
+      if (handle == nullptr) {
+        final message = _takeErrorMessage(bindings, errOut.value);
+        throw ChibiTtsException(message, code: 2);
       }
 
-      return ChibiTtsEngine._(bindings, handle, sampleRate, voices);
+      return _fromHandle(bindings, handle);
     });
+  }
+
+  static ChibiTtsEngine _fromHandle(
+    ChibiTtsBindings bindings,
+    Pointer<ChibiTtsHandle> handle,
+  ) {
+    final sampleRate = bindings.sampleRate(handle);
+    final voicesPtr = bindings.voicesCsv(handle);
+    final List<String> voices;
+    if (voicesPtr == nullptr) {
+      voices = const <String>[];
+    } else {
+      try {
+        final csv = voicesPtr.toDartString();
+        voices = csv.isEmpty
+            ? const <String>[]
+            : List<String>.unmodifiable(csv.split(','));
+      } finally {
+        bindings.freeString(voicesPtr);
+      }
+    }
+
+    return ChibiTtsEngine._(bindings, handle, sampleRate, voices);
   }
 
   final ChibiTtsBindings _bindings;
@@ -287,6 +325,92 @@ final class ChibiTtsEngine {
     });
   }
 
+  /// Synthesizes Mandarin [text] into a 44-byte RIFF PCM_16 mono WAV buffer.
+  ///
+  /// Defaults to an empty voice name so the engine selects voice index 0.
+  ChibiTtsSynthesisResult synthesizeMandarin(
+    String text, {
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(
+      voice: '',
+    ),
+  }) {
+    _ensureOpen();
+    return using((arena) {
+      final textPtr = text.toNativeUtf8(allocator: arena);
+      final voicePtr = options.voice.isEmpty
+          ? nullptr
+          : options.voice.toNativeUtf8(allocator: arena);
+      final outBuf = arena<Pointer<Uint8>>()..value = nullptr;
+      final outLen = arena<Size>()..value = 0;
+      final errOut = arena<Pointer<Utf8>>()..value = nullptr;
+
+      final rc = _bindings.synthesizeMandarinWav(
+        _handle,
+        textPtr,
+        voicePtr,
+        options.speed,
+        options.pitchShift,
+        options.seed,
+        outBuf,
+        outLen,
+        errOut,
+      );
+
+      if (rc != 0) {
+        final message = _takeErrorMessage(_bindings, errOut.value);
+        throw ChibiTtsException(message, code: rc);
+      }
+
+      return _copyWavResult(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Synthesizes Mandarin [text] into WAV audio paired with frame-accurate UTF-16 timing spans.
+  ///
+  /// Defaults to an empty voice name so the engine selects voice index 0.
+  ChibiTtsSynthesisResult synthesizeMandarinWithTimestamps(
+    String text, {
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(
+      voice: '',
+    ),
+  }) {
+    _ensureOpen();
+    return using((arena) {
+      final textPtr = text.toNativeUtf8(allocator: arena);
+      final voicePtr = options.voice.isEmpty
+          ? nullptr
+          : options.voice.toNativeUtf8(allocator: arena);
+      final outBuf = arena<Pointer<Uint8>>()..value = nullptr;
+      final outLen = arena<Size>()..value = 0;
+      final outTimingsJson = arena<Pointer<Utf8>>()..value = nullptr;
+      final errOut = arena<Pointer<Utf8>>()..value = nullptr;
+
+      final rc = _bindings.synthesizeMandarinWithTimestamps(
+        _handle,
+        textPtr,
+        voicePtr,
+        options.speed,
+        options.pitchShift,
+        options.seed,
+        outBuf,
+        outLen,
+        outTimingsJson,
+        errOut,
+      );
+
+      if (rc != 0) {
+        final message = _takeErrorMessage(_bindings, errOut.value);
+        throw ChibiTtsException(message, code: rc);
+      }
+
+      return _copyWavAndTimingsResult(
+        outBuf.value,
+        outLen.value,
+        outTimingsJson.value,
+      );
+    });
+  }
+
   /// Releases the native engine and its owned model buffers. Safe to call multiple times.
   void dispose() {
     final handle = _handle;
@@ -411,7 +535,39 @@ final class ChibiTtsWorker {
   static Future<ChibiTtsWorker> start(
     ChibiTtsModelPaths paths, {
     String? libraryPath,
-  }) async {
+  }) => _startWithInit(
+    (replyPort) => _WorkerInit(
+      replyPort: replyPort,
+      ttsGgufPath: paths.ttsGgufPath,
+      yomiGgufPath: paths.yomiGgufPath,
+      wordsTsvPath: paths.wordsTsvPath,
+      miliYomiZhGgufPath: null,
+      mandarin: false,
+      libraryPath: libraryPath,
+    ),
+  );
+
+  /// Spawns the background isolate and loads a Mandarin (`zh-l1-1`) engine with an
+  /// optional `mili-yomi-zh` neural polyphone model.
+  static Future<ChibiTtsWorker> startMandarin({
+    required String ttsGgufPath,
+    String? miliYomiZhGgufPath,
+    String? libraryPath,
+  }) => _startWithInit(
+    (replyPort) => _WorkerInit(
+      replyPort: replyPort,
+      ttsGgufPath: ttsGgufPath,
+      yomiGgufPath: null,
+      wordsTsvPath: null,
+      miliYomiZhGgufPath: miliYomiZhGgufPath,
+      mandarin: true,
+      libraryPath: libraryPath,
+    ),
+  );
+
+  static Future<ChibiTtsWorker> _startWithInit(
+    _WorkerInit Function(SendPort replyPort) buildInit,
+  ) async {
     final initPort = ReceivePort();
     final exitPort = ReceivePort();
     final initCompleter = Completer<Object?>();
@@ -437,13 +593,7 @@ final class ChibiTtsWorker {
     try {
       isolate = await Isolate.spawn<_WorkerInit>(
         _workerMain,
-        _WorkerInit(
-          replyPort: initPort.sendPort,
-          ttsGgufPath: paths.ttsGgufPath,
-          yomiGgufPath: paths.yomiGgufPath,
-          wordsTsvPath: paths.wordsTsvPath,
-          libraryPath: libraryPath,
-        ),
+        buildInit(initPort.sendPort),
         onExit: exitPort.sendPort,
         debugName: 'chibi_tts_worker',
       );
@@ -610,6 +760,58 @@ final class ChibiTtsWorker {
     return (await completer.future) as ChibiTtsSynthesisResult;
   }
 
+  /// Synthesizes Mandarin [text] on the background isolate.
+  ///
+  /// Defaults to an empty voice name so the engine selects voice index 0.
+  Future<ChibiTtsSynthesisResult> synthesizeMandarin(
+    String text, {
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(
+      voice: '',
+    ),
+  }) async {
+    _ensureOpen();
+    final id = _nextRequestId++;
+    final completer = Completer<Object?>();
+    _pending[id] = completer;
+    _commandPort.send(
+      _SynthesizeMandarinRequest(
+        id: id,
+        text: text,
+        voice: options.voice,
+        speed: options.speed,
+        pitchShift: options.pitchShift,
+        seed: options.seed,
+      ),
+    );
+    return (await completer.future) as ChibiTtsSynthesisResult;
+  }
+
+  /// Synthesizes Mandarin [text] with frame-accurate UTF-16 timing spans on the background isolate.
+  ///
+  /// Defaults to an empty voice name so the engine selects voice index 0.
+  Future<ChibiTtsSynthesisResult> synthesizeMandarinWithTimestamps(
+    String text, {
+    ChibiTtsSynthesisOptions options = const ChibiTtsSynthesisOptions(
+      voice: '',
+    ),
+  }) async {
+    _ensureOpen();
+    final id = _nextRequestId++;
+    final completer = Completer<Object?>();
+    _pending[id] = completer;
+    _commandPort.send(
+      _SynthesizeMandarinWithTimestampsRequest(
+        id: id,
+        text: text,
+        voice: options.voice,
+        speed: options.speed,
+        pitchShift: options.pitchShift,
+        seed: options.seed,
+      ),
+    );
+    return (await completer.future) as ChibiTtsSynthesisResult;
+  }
+
   /// Destroys the native handle and terminates the worker isolate cleanly. Safe to call multiple times.
   Future<void> dispose() {
     final existing = _disposeFuture;
@@ -714,6 +916,8 @@ final class _WorkerInit {
     required this.ttsGgufPath,
     required this.yomiGgufPath,
     required this.wordsTsvPath,
+    required this.miliYomiZhGgufPath,
+    required this.mandarin,
     required this.libraryPath,
   });
 
@@ -721,6 +925,8 @@ final class _WorkerInit {
   final String ttsGgufPath;
   final String? yomiGgufPath;
   final String? wordsTsvPath;
+  final String? miliYomiZhGgufPath;
+  final bool mandarin;
   final String? libraryPath;
 }
 
@@ -827,6 +1033,42 @@ final class _SynthesizeLayer1WithTimestampsRequest {
   final int seed;
 }
 
+final class _SynthesizeMandarinRequest {
+  const _SynthesizeMandarinRequest({
+    required this.id,
+    required this.text,
+    required this.voice,
+    required this.speed,
+    required this.pitchShift,
+    required this.seed,
+  });
+
+  final int id;
+  final String text;
+  final String voice;
+  final double speed;
+  final double pitchShift;
+  final int seed;
+}
+
+final class _SynthesizeMandarinWithTimestampsRequest {
+  const _SynthesizeMandarinWithTimestampsRequest({
+    required this.id,
+    required this.text,
+    required this.voice,
+    required this.speed,
+    required this.pitchShift,
+    required this.seed,
+  });
+
+  final int id;
+  final String text;
+  final String voice;
+  final double speed;
+  final double pitchShift;
+  final int seed;
+}
+
 final class _ShutdownRequest {
   const _ShutdownRequest({required this.id});
 
@@ -870,14 +1112,20 @@ final class _ShutdownAckReply {
 void _workerMain(_WorkerInit init) {
   final ChibiTtsEngine engine;
   try {
-    engine = ChibiTtsEngine.create(
-      ChibiTtsModelPaths(
-        ttsGgufPath: init.ttsGgufPath,
-        yomiGgufPath: init.yomiGgufPath,
-        wordsTsvPath: init.wordsTsvPath,
-      ),
-      libraryPath: init.libraryPath,
-    );
+    engine = init.mandarin
+        ? ChibiTtsEngine.createMandarin(
+            ttsGgufPath: init.ttsGgufPath,
+            miliYomiZhGgufPath: init.miliYomiZhGgufPath,
+            libraryPath: init.libraryPath,
+          )
+        : ChibiTtsEngine.create(
+            ChibiTtsModelPaths(
+              ttsGgufPath: init.ttsGgufPath,
+              yomiGgufPath: init.yomiGgufPath,
+              wordsTsvPath: init.wordsTsvPath,
+            ),
+            libraryPath: init.libraryPath,
+          );
   } on ChibiTtsException catch (e) {
     init.replyPort.send(_WorkerErrorReply(e.message, code: e.code));
     return;
@@ -1015,6 +1263,75 @@ void _workerMain(_WorkerInit init) {
           message.symbols,
           message.pitch,
           spans: spans,
+          options: ChibiTtsSynthesisOptions(
+            voice: message.voice,
+            speed: message.speed,
+            pitchShift: message.pitchShift,
+            seed: message.seed,
+          ),
+        );
+        responsePort?.send(
+          _SynthesisSuccessReply(
+            id: message.id,
+            wavTransfer: TransferableTypedData.fromList(<Uint8List>[
+              result.wavBytes,
+            ]),
+            sampleRate: result.sampleRate,
+            durationMicros: result.duration.inMicroseconds,
+            timingsJson: result.timings
+                .map((t) => t.toJson())
+                .toList(growable: false),
+          ),
+        );
+      } on ChibiTtsException catch (e) {
+        responsePort?.send(
+          _RequestErrorReply(id: message.id, message: e.message, code: e.code),
+        );
+      } catch (e) {
+        responsePort?.send(
+          _RequestErrorReply(id: message.id, message: e.toString()),
+        );
+      }
+      return;
+    }
+
+    if (message is _SynthesizeMandarinRequest) {
+      try {
+        final result = engine.synthesizeMandarin(
+          message.text,
+          options: ChibiTtsSynthesisOptions(
+            voice: message.voice,
+            speed: message.speed,
+            pitchShift: message.pitchShift,
+            seed: message.seed,
+          ),
+        );
+        responsePort?.send(
+          _SynthesisSuccessReply(
+            id: message.id,
+            wavTransfer: TransferableTypedData.fromList(<Uint8List>[
+              result.wavBytes,
+            ]),
+            sampleRate: result.sampleRate,
+            durationMicros: result.duration.inMicroseconds,
+          ),
+        );
+      } on ChibiTtsException catch (e) {
+        responsePort?.send(
+          _RequestErrorReply(id: message.id, message: e.message, code: e.code),
+        );
+      } catch (e) {
+        responsePort?.send(
+          _RequestErrorReply(id: message.id, message: e.toString()),
+        );
+      }
+      return;
+    }
+
+    if (message is _SynthesizeMandarinWithTimestampsRequest) {
+      try {
+        final result = engine.synthesizeMandarinWithTimestamps(
+          message.text,
           options: ChibiTtsSynthesisOptions(
             voice: message.voice,
             speed: message.speed,

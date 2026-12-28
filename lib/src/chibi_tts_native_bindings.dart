@@ -24,6 +24,71 @@ external Pointer<ChibiTtsHandle> _nativeCreate(
 );
 
 @Native<
+  Pointer<ChibiTtsHandle> Function(
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Pointer<Pointer<Utf8>>,
+  )
+>(symbol: 'chibi_tts_create_mandarin', assetId: _assetId)
+external Pointer<ChibiTtsHandle> _nativeCreateMandarin(
+  Pointer<Utf8> ttsGgufPath,
+  Pointer<Utf8> miliYomiZhGgufPath,
+  Pointer<Pointer<Utf8>> errOut,
+);
+
+@Native<
+  Int32 Function(
+    Pointer<ChibiTtsHandle>,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Float,
+    Float,
+    Uint32,
+    Pointer<Pointer<Uint8>>,
+    Pointer<Size>,
+    Pointer<Pointer<Utf8>>,
+  )
+>(symbol: 'chibi_tts_synthesize_mandarin_wav', assetId: _assetId)
+external int _nativeSynthesizeMandarinWav(
+  Pointer<ChibiTtsHandle> handle,
+  Pointer<Utf8> textUtf8,
+  Pointer<Utf8> voiceUtf8,
+  double speed,
+  double pitchShift,
+  int seed,
+  Pointer<Pointer<Uint8>> outBuf,
+  Pointer<Size> outLen,
+  Pointer<Pointer<Utf8>> errOut,
+);
+
+@Native<
+  Int32 Function(
+    Pointer<ChibiTtsHandle>,
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Float,
+    Float,
+    Uint32,
+    Pointer<Pointer<Uint8>>,
+    Pointer<Size>,
+    Pointer<Pointer<Utf8>>,
+    Pointer<Pointer<Utf8>>,
+  )
+>(symbol: 'chibi_tts_synthesize_mandarin_with_timestamps', assetId: _assetId)
+external int _nativeSynthesizeMandarinWithTimestamps(
+  Pointer<ChibiTtsHandle> handle,
+  Pointer<Utf8> textUtf8,
+  Pointer<Utf8> voiceUtf8,
+  double speed,
+  double pitchShift,
+  int seed,
+  Pointer<Pointer<Uint8>> outBuf,
+  Pointer<Size> outLen,
+  Pointer<Pointer<Utf8>> outTimingsJson,
+  Pointer<Pointer<Utf8>> errOut,
+);
+
+@Native<
   Int32 Function(
     Pointer<ChibiTtsHandle>,
     Pointer<Utf8>,
@@ -186,6 +251,17 @@ typedef _CreateDart = Pointer<ChibiTtsHandle> Function(
   Pointer<Pointer<Utf8>>,
 );
 
+typedef _CreateMandarinNative = Pointer<ChibiTtsHandle> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Pointer<Utf8>>,
+);
+typedef _CreateMandarinDart = Pointer<ChibiTtsHandle> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Pointer<Utf8>>,
+);
+
 typedef _SynthesizeWavNative = Int32 Function(
   Pointer<ChibiTtsHandle>,
   Pointer<Utf8>,
@@ -319,6 +395,37 @@ abstract interface class ChibiTtsBindings {
     Pointer<Pointer<Utf8>> errOut,
   );
 
+  Pointer<ChibiTtsHandle> createMandarin(
+    Pointer<Utf8> ttsGgufPath,
+    Pointer<Utf8> miliYomiZhGgufPath,
+    Pointer<Pointer<Utf8>> errOut,
+  );
+
+  int synthesizeMandarinWav(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> textUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> errOut,
+  );
+
+  int synthesizeMandarinWithTimestamps(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> textUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> outTimingsJson,
+    Pointer<Pointer<Utf8>> errOut,
+  );
+
   int synthesizeWav(
     Pointer<ChibiTtsHandle> handle,
     Pointer<Utf8> textUtf8,
@@ -398,6 +505,61 @@ final class ChibiTtsNativeAssetBindings implements ChibiTtsBindings {
     Pointer<Utf8> wordsTsvPath,
     Pointer<Pointer<Utf8>> errOut,
   ) => _nativeCreate(ttsGgufPath, yomiGgufPath, wordsTsvPath, errOut);
+
+  @override
+  Pointer<ChibiTtsHandle> createMandarin(
+    Pointer<Utf8> ttsGgufPath,
+    Pointer<Utf8> miliYomiZhGgufPath,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _nativeCreateMandarin(ttsGgufPath, miliYomiZhGgufPath, errOut);
+
+  @override
+  int synthesizeMandarinWav(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> textUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _nativeSynthesizeMandarinWav(
+    handle,
+    textUtf8,
+    voiceUtf8,
+    speed,
+    pitchShift,
+    seed,
+    outBuf,
+    outLen,
+    errOut,
+  );
+
+  @override
+  int synthesizeMandarinWithTimestamps(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> textUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> outTimingsJson,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _nativeSynthesizeMandarinWithTimestamps(
+    handle,
+    textUtf8,
+    voiceUtf8,
+    speed,
+    pitchShift,
+    seed,
+    outBuf,
+    outLen,
+    outTimingsJson,
+    errOut,
+  );
 
   @override
   int synthesizeWav(
@@ -531,10 +693,23 @@ final class ChibiTtsDynamicLibraryBindings implements ChibiTtsBindings {
     : _create = library.lookupFunction<_CreateNative, _CreateDart>(
         'chibi_tts_create',
       ),
+      _createMandarin = library
+          .lookupFunction<_CreateMandarinNative, _CreateMandarinDart>(
+            'chibi_tts_create_mandarin',
+          ),
       _synthesizeWav = library
           .lookupFunction<_SynthesizeWavNative, _SynthesizeWavDart>(
             'chibi_tts_synthesize_wav',
           ),
+      _synthesizeMandarinWav = library
+          .lookupFunction<_SynthesizeWavNative, _SynthesizeWavDart>(
+            'chibi_tts_synthesize_mandarin_wav',
+          ),
+      _synthesizeMandarinWithTimestamps = library
+          .lookupFunction<
+            _SynthesizeWavWithTimestampsNative,
+            _SynthesizeWavWithTimestampsDart
+          >('chibi_tts_synthesize_mandarin_with_timestamps'),
       _synthesizeLayer1Wav = library
           .lookupFunction<_SynthesizeLayer1WavNative, _SynthesizeLayer1WavDart>(
             'chibi_tts_synthesize_layer1_wav',
@@ -572,7 +747,10 @@ final class ChibiTtsDynamicLibraryBindings implements ChibiTtsBindings {
       ChibiTtsDynamicLibraryBindings._(DynamicLibrary.open(libraryPath));
 
   final _CreateDart _create;
+  final _CreateMandarinDart _createMandarin;
   final _SynthesizeWavDart _synthesizeWav;
+  final _SynthesizeWavDart _synthesizeMandarinWav;
+  final _SynthesizeWavWithTimestampsDart _synthesizeMandarinWithTimestamps;
   final _SynthesizeLayer1WavDart _synthesizeLayer1Wav;
   final _SynthesizeWavWithTimestampsDart _synthesizeWavWithTimestamps;
   final _SynthesizeLayer1WithTimestampsDart _synthesizeLayer1WithTimestamps;
@@ -590,6 +768,61 @@ final class ChibiTtsDynamicLibraryBindings implements ChibiTtsBindings {
     Pointer<Utf8> wordsTsvPath,
     Pointer<Pointer<Utf8>> errOut,
   ) => _create(ttsGgufPath, yomiGgufPath, wordsTsvPath, errOut);
+
+  @override
+  Pointer<ChibiTtsHandle> createMandarin(
+    Pointer<Utf8> ttsGgufPath,
+    Pointer<Utf8> miliYomiZhGgufPath,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _createMandarin(ttsGgufPath, miliYomiZhGgufPath, errOut);
+
+  @override
+  int synthesizeMandarinWav(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> textUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _synthesizeMandarinWav(
+    handle,
+    textUtf8,
+    voiceUtf8,
+    speed,
+    pitchShift,
+    seed,
+    outBuf,
+    outLen,
+    errOut,
+  );
+
+  @override
+  int synthesizeMandarinWithTimestamps(
+    Pointer<ChibiTtsHandle> handle,
+    Pointer<Utf8> textUtf8,
+    Pointer<Utf8> voiceUtf8,
+    double speed,
+    double pitchShift,
+    int seed,
+    Pointer<Pointer<Uint8>> outBuf,
+    Pointer<Size> outLen,
+    Pointer<Pointer<Utf8>> outTimingsJson,
+    Pointer<Pointer<Utf8>> errOut,
+  ) => _synthesizeMandarinWithTimestamps(
+    handle,
+    textUtf8,
+    voiceUtf8,
+    speed,
+    pitchShift,
+    seed,
+    outBuf,
+    outLen,
+    outTimingsJson,
+    errOut,
+  );
 
   @override
   int synthesizeWav(

@@ -274,6 +274,8 @@ pub struct ChibiEngine {
     yomi: ManuallyDrop<Option<YomiModel<'static>>>,
     words: Words,
     frontend: Frontend,
+    zh_frontend: Option<zh_frontend::ZhFrontend>,
+    mili_yomi_zh: Option<zh_frontend::MiliYomiZh>,
     tts_bytes: ManuallyDrop<AlignedBytes>,
     yomi_bytes: ManuallyDrop<Option<AlignedBytes>>,
 }
@@ -358,8 +360,76 @@ impl ChibiEngine {
             yomi: ManuallyDrop::new(yomi),
             words,
             frontend,
+            zh_frontend: None,
+            mili_yomi_zh: None,
             tts_bytes: ManuallyDrop::new(tts_bytes),
             yomi_bytes: ManuallyDrop::new(yomi_bytes),
+        })
+    }
+
+    pub fn from_mandarin_paths(
+        tts_gguf_path: &Path,
+        mili_yomi_zh_gguf_path: Option<&Path>,
+    ) -> Result<Self, EngineError> {
+        let tts_bytes = AlignedBytes::from_file(tts_gguf_path)?;
+        let tts_slice = unsafe { tts_bytes.as_static_slice() };
+        let tts_gguf = chibi_core::gguf::read(tts_slice).map_err(|e| {
+            EngineError::io(format!(
+                "invalid TTS GGUF {}: {e}",
+                tts_gguf_path.display()
+            ))
+        })?;
+        let tts = TtsModel::new(&tts_gguf)
+            .map_err(|e| EngineError::io(format!("failed to load TTS model: {e}")))?;
+
+        if tts.config.input_layout != "zh-l1-1" {
+            return Err(EngineError::invalid_arg(format!(
+                "expected zh-l1-1 model for Mandarin synthesis, got '{}'",
+                tts.config.input_layout
+            )));
+        }
+
+        let frontend = Frontend::for_layout(
+            &tts.config.symbols,
+            &tts.config.input_layout,
+            &tts.config.input_devoice,
+        )
+        .map_err(EngineError::io)?;
+
+        let mili_yomi_zh = match mili_yomi_zh_gguf_path {
+            Some(path) => Some(zh_frontend::MiliYomiZh::from_file(path).map_err(|e| {
+                EngineError::io(format!(
+                    "failed to load mili-yomi-zh model {}: {e}",
+                    path.display()
+                ))
+            })?),
+            None => None,
+        };
+
+        Ok(Self {
+            tts: ManuallyDrop::new(tts),
+            yomi: ManuallyDrop::new(None),
+            words: Words::default(),
+            frontend,
+            zh_frontend: Some(zh_frontend::ZhFrontend::new()),
+            mili_yomi_zh,
+            tts_bytes: ManuallyDrop::new(tts_bytes),
+            yomi_bytes: ManuallyDrop::new(None),
+        })
+    }
+
+    pub fn has_mili_yomi_zh(&self) -> bool {
+        self.mili_yomi_zh.is_some()
+    }
+
+    pub fn frontend_mandarin(
+        &self,
+        text: &str,
+    ) -> Result<zh_frontend::FrontendOutput, EngineError> {
+        let zh = self.require_zh_frontend()?;
+        Ok(match &self.mili_yomi_zh {
+            Some(yomi) => zh.to_zh_l1_with_spans_and_neural(text, yomi),
+            None => zh.to_zh_l1_with_spans(text),
         })
     }
 
@@ -389,6 +459,140 @@ impl ChibiEngine {
                 "yomi model is not loaded; pass yomi_gguf_path or use synthesize_layer1",
             )
         })
+    }
+
+    fn require_zh_frontend(&self) -> Result<&zh_frontend::ZhFrontend, EngineError> {
+        self.zh_frontend.as_ref().ok_or_else(|| {
+            EngineError::invalid_arg(
+                "Mandarin frontend is not loaded; create the engine with from_mandarin_paths",
+            )
+        })
+    }
+
+    pub fn synthesize_mandarin_wav(
+        &self,
+        text: &str,
+        params: SynthesisParams<'_>,
+    ) -> Result<Vec<u8>, EngineError> {
+        let out = self.synthesize_mandarin_with_timestamps(text, params)?;
+        Ok(out.wav)
+    }
+
+    pub fn synthesize_mandarin_with_timestamps(
+        &self,
+        text: &str,
+        params: SynthesisParams<'_>,
+    ) -> Result<SynthesisOutput, EngineError> {
+        let zh = self.require_zh_frontend()?;
+        let options = self.resolve_options(params)?;
+
+        let mut utterances = Vec::new();
+        for slice in zh.split_sentences_with_spans(text, 60) {
+            self.collect_mandarin_utterances(zh, &slice, &mut utterances)?;
+        }
+        if utterances.is_empty() {
+            return Err(EngineError::synthesis(
+                "input contains no speakable Mandarin text",
+            ));
+        }
+
+        let sample_rate = self.sample_rate();
+        let hop = self.hop();
+        let mut audio = Vec::new();
+        let mut global_frame_offset: usize = 0;
+        let mut alignments: Vec<(Vec<Option<zh_frontend::TextSpan>>, Vec<usize>)> =
+            Vec::with_capacity(utterances.len());
+
+        for (input, symbol_spans) in utterances {
+            let out = self
+                .tts
+                .synthesize::<String>(&input.ids, &input.stress, &options, None, None, Ok)
+                .map_err(EngineError::synthesis)?;
+            if out.audio.iter().any(|s| !s.is_finite()) {
+                return Err(EngineError::synthesis(
+                    "synthesized audio contained a non-finite sample",
+                ));
+            }
+            audio.extend_from_slice(&out.audio);
+            global_frame_offset += out.durations.iter().sum::<usize>();
+            alignments.push((symbol_spans, out.durations));
+        }
+
+        let duration_ms = frame_to_ms(global_frame_offset, hop, sample_rate);
+        let pairs: Vec<(&[Option<zh_frontend::TextSpan>], &[usize])> = alignments
+            .iter()
+            .map(|(spans, durs)| (spans.as_slice(), durs.as_slice()))
+            .collect();
+        let timed_segments = zh_frontend::align_sentence_durations(text, &pairs, sample_rate, hop)
+            .map_err(EngineError::synthesis)?;
+
+        let mut timings: Vec<TimingSpan> = Vec::with_capacity(timed_segments.len());
+        for seg in timed_segments {
+            let utf16_start = u32::try_from(seg.utf16_start)
+                .map_err(|_| EngineError::synthesis("UTF-16 start offset exceeds u32::MAX"))?;
+            let utf16_end = u32::try_from(seg.utf16_end)
+                .map_err(|_| EngineError::synthesis("UTF-16 end offset exceeds u32::MAX"))?;
+            let mut start_ms = seg.start_ms.min(duration_ms);
+            if let Some(prev) = timings.last() {
+                start_ms = start_ms.max(prev.end_ms);
+            }
+            let end_ms = seg.end_ms.min(duration_ms).max(start_ms);
+            timings.push(TimingSpan {
+                utf16_start,
+                utf16_end,
+                start_ms,
+                end_ms,
+                text: seg.text,
+            });
+        }
+
+        limit_peak(&mut audio).map_err(EngineError::synthesis)?;
+        let wav = encode_pcm16_mono_wav(&audio, sample_rate).map_err(EngineError::synthesis)?;
+        Ok(SynthesisOutput {
+            wav,
+            sample_rate,
+            duration_ms,
+            timings,
+        })
+    }
+
+    fn collect_mandarin_utterances(
+        &self,
+        zh: &zh_frontend::ZhFrontend,
+        slice: &zh_frontend::splitter::SentenceSlice,
+        out: &mut Vec<(ModelInput, Vec<Option<zh_frontend::TextSpan>>)>,
+    ) -> Result<(), EngineError> {
+        let mut fo = match &self.mili_yomi_zh {
+            Some(yomi) => zh.to_zh_l1_with_spans_and_neural(&slice.text, yomi),
+            None => zh.to_zh_l1_with_spans(&slice.text),
+        };
+        if fo.symbols.is_empty() {
+            return Ok(());
+        }
+
+        let token_limit = self.tts.config.max_tokens.saturating_sub(12);
+        if fo.symbols.len() > token_limit {
+            let Some((left, right)) = split_sentence_slice_in_half(slice) else {
+                return Err(EngineError::synthesis(format!(
+                    "Mandarin utterance exceeds max_tokens ({}) and cannot be split: {}",
+                    self.tts.config.max_tokens, slice.text
+                )));
+            };
+            self.collect_mandarin_utterances(zh, &left, out)?;
+            self.collect_mandarin_utterances(zh, &right, out)?;
+            return Ok(());
+        }
+
+        fo.offset_spans(slice.span.char_start, slice.span.utf16_start);
+        let Some(input) = self
+            .frontend
+            .from_layer1(&fo.symbols, &fo.tones, self.tts.config.pitch_values)
+            .map_err(EngineError::synthesis)?
+        else {
+            return Ok(());
+        };
+        out.push((input, fo.symbol_spans));
+        Ok(())
     }
 
     pub fn synthesize_wav(
@@ -859,6 +1063,54 @@ impl ChibiEngine {
     }
 }
 
+fn split_sentence_slice_in_half(
+    slice: &zh_frontend::splitter::SentenceSlice,
+) -> Option<(
+    zh_frontend::splitter::SentenceSlice,
+    zh_frontend::splitter::SentenceSlice,
+)> {
+    let chars: Vec<char> = slice.text.chars().collect();
+    if chars.len() < 2 {
+        return None;
+    }
+
+    let mut utf16_prefix = Vec::with_capacity(chars.len() + 1);
+    let mut u16_acc = slice.span.utf16_start;
+    utf16_prefix.push(u16_acc);
+    for &ch in &chars {
+        u16_acc += ch.len_utf16();
+        utf16_prefix.push(u16_acc);
+    }
+
+    let make_sub = |start: usize, end: usize| -> Option<zh_frontend::splitter::SentenceSlice> {
+        let mut s = start;
+        let mut e = end;
+        while s < e && chars[s].is_whitespace() {
+            s += 1;
+        }
+        while e > s && chars[e - 1].is_whitespace() {
+            e -= 1;
+        }
+        if s == e {
+            return None;
+        }
+        Some(zh_frontend::splitter::SentenceSlice {
+            text: chars[s..e].iter().collect(),
+            span: zh_frontend::TextSpan {
+                char_start: slice.span.char_start + s,
+                char_end: slice.span.char_start + e,
+                utf16_start: utf16_prefix[s],
+                utf16_end: utf16_prefix[e],
+            },
+        })
+    };
+
+    let mid = chars.len() / 2;
+    let left = make_sub(0, mid)?;
+    let right = make_sub(mid, chars.len())?;
+    Some((left, right))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +1127,49 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.code, ErrorCode::IoOrModelLoad);
+    }
+
+    #[test]
+    fn missing_mandarin_model_path_returns_io_error() {
+        let err = match ChibiEngine::from_mandarin_paths(
+            Path::new("/nonexistent/zh_tts.gguf"),
+            None,
+        ) {
+            Ok(_) => panic!("expected missing Mandarin TTS model path to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, ErrorCode::IoOrModelLoad);
+    }
+
+    #[test]
+    fn split_sentence_slice_in_half_preserves_utf16_and_char_offsets() {
+        let original = "  😀今天天气真好！";
+        let zh = zh_frontend::ZhFrontend::new();
+        let slices = zh.split_sentences_with_spans(original, 60);
+        assert_eq!(slices.len(), 1);
+        let (left, right) = split_sentence_slice_in_half(&slices[0]).expect("should split");
+        assert_eq!(left.text, "😀今天天");
+        assert_eq!(right.text, "气真好！");
+        assert_eq!(left.span.char_start, 2);
+        assert_eq!(left.span.char_end, 6);
+        assert_eq!(left.span.utf16_start, 2);
+        assert_eq!(left.span.utf16_end, 7);
+        assert_eq!(right.span.char_start, 6);
+        assert_eq!(right.span.char_end, 10);
+        assert_eq!(right.span.utf16_start, 7);
+        assert_eq!(right.span.utf16_end, 11);
+        assert_eq!(
+            slice_utf16_exact(original, left.span.utf16_start as u32, left.span.utf16_end as u32),
+            left.text
+        );
+        assert_eq!(
+            slice_utf16_exact(
+                original,
+                right.span.utf16_start as u32,
+                right.span.utf16_end as u32
+            ),
+            right.text
+        );
     }
 
     #[test]
@@ -1169,6 +1464,186 @@ mod tests {
                 "  {:>4}..{:<4} ms | {:>2}..{:<2} u16 | {}",
                 s.start_ms, s.end_ms, s.utf16_start, s.utf16_end, s.text
             );
+        }
+    }
+
+    fn assert_valid_pcm16_24khz_wav(wav: &[u8]) {
+        assert!(wav.len() > 44);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let sr = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+        assert_eq!(sr, 24_000);
+        let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert_eq!(data_len, wav.len() - 44);
+        assert_eq!(data_len % 2, 0);
+        let mut peak: i32 = 0;
+        for chunk in wav[44..].chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+            peak = peak.max(s.abs());
+        }
+        assert!(peak > 100, "expected audible PCM audio, peak={peak}");
+        assert!(peak <= 32_767, "unexpected clipped PCM peak={peak}");
+    }
+
+    #[test]
+    fn real_model_mandarin_rule_only_and_neural_yomi_timestamps() {
+        let Ok(zh_gguf) = std::env::var("CHIBI_TTS_TEST_ZH_GGUF") else {
+            return;
+        };
+        let zh_path = Path::new(&zh_gguf);
+
+        let l1_only = ChibiEngine::from_paths_optional(zh_path, None, None)
+            .expect("zh-l1-1 GGUF should load in layer1 mode");
+        let no_fe_err = l1_only
+            .synthesize_mandarin_with_timestamps("你好世界。", SynthesisParams::default())
+            .unwrap_err();
+        assert_eq!(no_fe_err.code, ErrorCode::InvalidArgument);
+
+        let bad_yomi = match ChibiEngine::from_mandarin_paths(
+            zh_path,
+            Some(Path::new("/nonexistent/mili_yomi_zh.gguf")),
+        ) {
+            Ok(_) => panic!("expected missing mili-yomi-zh path to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(bad_yomi.code, ErrorCode::IoOrModelLoad);
+
+        let rule_engine = ChibiEngine::from_mandarin_paths(zh_path, None)
+            .expect("rule-only Mandarin engine should load");
+        assert!(!rule_engine.has_mili_yomi_zh());
+        assert_eq!(rule_engine.input_layout(), "zh-l1-1");
+        assert_eq!(rule_engine.sample_rate(), 24_000);
+
+        let empty_err = rule_engine
+            .synthesize_mandarin_with_timestamps("。。。", SynthesisParams::default())
+            .unwrap_err();
+        assert_eq!(empty_err.code, ErrorCode::Synthesis);
+
+        let rule_text = "😀你好，今天是2026年12月28日！天气真不错，我们去公园散步吧？";
+        let params = SynthesisParams {
+            voice: None,
+            speed: 1.0,
+            pitch_shift: 0.0,
+            seed: 42,
+        };
+        let rule_out = rule_engine
+            .synthesize_mandarin_with_timestamps(rule_text, params)
+            .expect("rule-only Mandarin synthesis should succeed");
+        assert_valid_pcm16_24khz_wav(&rule_out.wav);
+        assert_timing_invariants(rule_text, &rule_out);
+
+        let rule_wav = rule_engine
+            .synthesize_mandarin_wav(rule_text, params)
+            .expect("rule-only Mandarin wav synthesis should succeed");
+        assert_eq!(rule_wav, rule_out.wav);
+
+        let rule_s1 = "😀你好，今天是2026年12月28日！";
+        let rule_s1_out = rule_engine
+            .synthesize_mandarin_with_timestamps(rule_s1, params)
+            .expect("sentence 1 synthesis should succeed");
+        let s1_u16_len = rule_s1.encode_utf16().count() as u32;
+        let first_s2 = rule_out
+            .timings
+            .iter()
+            .find(|s| s.utf16_start >= s1_u16_len)
+            .expect("expected spans from sentence 2");
+        assert!(
+            first_s2.start_ms >= rule_s1_out.duration_ms,
+            "sentence 2 start_ms={} must be >= sentence 1 duration_ms={}",
+            first_s2.start_ms,
+            rule_s1_out.duration_ms
+        );
+
+        let save_dir = std::env::var("CHIBI_TTS_SAVE_ZH_WAV_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if let Some(dir) = &save_dir {
+            fs::create_dir_all(dir).expect("create save wav dir");
+            fs::write(dir.join("mandarin_rule_only.wav"), &rule_out.wav)
+                .expect("write mandarin_rule_only.wav");
+        }
+
+        let Ok(yomi_zh_gguf) = std::env::var("CHIBI_TTS_TEST_MILI_YOMI_ZH_GGUF") else {
+            return;
+        };
+        if yomi_zh_gguf.is_empty() {
+            return;
+        }
+
+        let neural_engine =
+            ChibiEngine::from_mandarin_paths(zh_path, Some(Path::new(&yomi_zh_gguf)))
+                .expect("neural Mandarin engine should load");
+        assert!(neural_engine.has_mili_yomi_zh());
+
+        let guitar_sent = "这把吉他弹得真好听，不是子弹";
+        let rule_guitar = rule_engine.frontend_mandarin(guitar_sent).unwrap();
+        let neural_guitar = neural_engine.frontend_mandarin(guitar_sent).unwrap();
+        assert_ne!(rule_guitar.pinyin, neural_guitar.pinyin);
+        assert_eq!(rule_guitar.pinyin[4], "dan4");
+        assert_eq!(neural_guitar.pinyin[4], "tan2");
+        assert_eq!(neural_guitar.pinyin[5], "de5");
+        assert_eq!(neural_guitar.pinyin[12], "dan4");
+
+        let ac_sent = "他把空调温度调低，准备调查原因";
+        let rule_ac = rule_engine.frontend_mandarin(ac_sent).unwrap();
+        let neural_ac = neural_engine.frontend_mandarin(ac_sent).unwrap();
+        assert_ne!(rule_ac.pinyin, neural_ac.pinyin);
+        assert_eq!(rule_ac.pinyin[6], "diao4");
+        assert_eq!(neural_ac.pinyin[6], "tiao2");
+        assert_eq!(neural_ac.pinyin[10], "diao4");
+
+        eprintln!(
+            "NEURAL_POLYPHONE_COMPARE\n  {guitar_sent}\n    rule  : {:?}\n    neural: {:?}\n  {ac_sent}\n    rule  : {:?}\n    neural: {:?}",
+            rule_guitar.pinyin, neural_guitar.pinyin, rule_ac.pinyin, neural_ac.pinyin
+        );
+
+        let poly_text = "这把吉他弹得真好听，不是子弹。他把空调温度调低，准备调查原因。";
+        let poly_out = neural_engine
+            .synthesize_mandarin_with_timestamps(poly_text, params)
+            .expect("neural polyphone synthesis should succeed");
+        assert_valid_pcm16_24khz_wav(&poly_out.wav);
+        assert_timing_invariants(poly_text, &poly_out);
+
+        let multi_text = "😀2026年12月28日，我去银行办理业务，觉得非常方便！\n下午孩子慢慢长大了，我们一起去公园听音乐，大家都很快乐。";
+        let multi_out = neural_engine
+            .synthesize_mandarin_with_timestamps(multi_text, params)
+            .expect("neural multi-sentence synthesis should succeed");
+        assert_valid_pcm16_24khz_wav(&multi_out.wav);
+        assert_timing_invariants(multi_text, &multi_out);
+
+        let multi_s1 = "😀2026年12月28日，我去银行办理业务，觉得非常方便！";
+        let multi_s1_out = neural_engine
+            .synthesize_mandarin_with_timestamps(multi_s1, params)
+            .expect("neural sentence 1 synthesis should succeed");
+        let multi_s1_u16_len = multi_s1.encode_utf16().count() as u32;
+        let multi_first_s2 = multi_out
+            .timings
+            .iter()
+            .find(|s| s.utf16_start >= multi_s1_u16_len)
+            .expect("expected spans from neural sentence 2");
+        assert!(
+            multi_first_s2.start_ms >= multi_s1_out.duration_ms,
+            "neural sentence 2 start_ms={} must be >= sentence 1 duration_ms={}",
+            multi_first_s2.start_ms,
+            multi_s1_out.duration_ms
+        );
+
+        eprintln!(
+            "ZH_E2E_SUMMARY rule_only_ms={} rule_spans={} neural_poly_ms={} neural_poly_spans={} neural_multi_ms={} neural_multi_spans={}",
+            rule_out.duration_ms,
+            rule_out.timings.len(),
+            poly_out.duration_ms,
+            poly_out.timings.len(),
+            multi_out.duration_ms,
+            multi_out.timings.len(),
+        );
+
+        if let Some(dir) = &save_dir {
+            fs::write(dir.join("mandarin_neural_polyphone.wav"), &poly_out.wav)
+                .expect("write mandarin_neural_polyphone.wav");
+            fs::write(dir.join("mandarin_neural_multisection.wav"), &multi_out.wav)
+                .expect("write mandarin_neural_multisection.wav");
         }
     }
 }

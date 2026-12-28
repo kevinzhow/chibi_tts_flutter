@@ -144,6 +144,37 @@ pub unsafe extern "C" fn chibi_tts_create(
     }
 }
 
+/// Create a new Mandarin Chibi TTS engine handle from a `zh-l1-1` TTS GGUF and optional
+/// `mili-yomi-zh` neural polyphone/prosody GGUF.
+///
+/// `mili_yomi_zh_gguf_path` may be null or empty for rule-only Mandarin frontend mode.
+/// `err_out` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chibi_tts_create_mandarin(
+    tts_gguf_path: *const c_char,
+    mili_yomi_zh_gguf_path: *const c_char,
+    err_out: *mut *mut c_char,
+) -> *mut ChibiTtsHandle {
+    clear_error(err_out);
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<ChibiEngine, EngineError> {
+        let tts_path = read_required_str(tts_gguf_path, "tts_gguf_path")?;
+        let yomi_zh_path = read_optional_str(mili_yomi_zh_gguf_path, "mili_yomi_zh_gguf_path")?;
+        ChibiEngine::from_mandarin_paths(Path::new(tts_path), yomi_zh_path.map(Path::new))
+    }));
+
+    match result {
+        Ok(Ok(engine)) => Box::into_raw(Box::new(ChibiTtsHandle { engine })),
+        Ok(Err(err)) => {
+            record_error(&err.message, err_out);
+            ptr::null_mut()
+        }
+        Err(_) => {
+            record_error("internal panic in chibi_tts_create_mandarin", err_out);
+            ptr::null_mut()
+        }
+    }
+}
+
 /// Synthesize UTF-8 Japanese text to a 44-byte RIFF PCM_16 mono WAV buffer.
 ///
 /// Returns 0 on success, or a non-zero error code on failure.
@@ -346,6 +377,137 @@ pub unsafe extern "C" fn chibi_tts_synthesize_wav_with_timestamps(
         Err(_) => {
             record_error(
                 "internal panic in chibi_tts_synthesize_wav_with_timestamps",
+                err_out,
+            );
+            ErrorCode::InternalPanic as i32
+        }
+    }
+}
+
+/// Synthesize UTF-8 Mandarin text to a 44-byte RIFF PCM_16 mono WAV buffer.
+///
+/// Returns 0 on success, or a non-zero error code on failure.
+/// On success, caller owns `*out_buf` (`*out_len` bytes) and must free it with `chibi_tts_free_buffer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chibi_tts_synthesize_mandarin_wav(
+    handle: *const ChibiTtsHandle,
+    text_utf8: *const c_char,
+    voice_utf8: *const c_char,
+    speed: f32,
+    pitch_shift: f32,
+    seed: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    clear_error(err_out);
+    if !out_buf.is_null() {
+        unsafe { *out_buf = ptr::null_mut() };
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), EngineError> {
+        if handle.is_null() {
+            return Err(EngineError::invalid_arg("handle must not be null"));
+        }
+        if out_buf.is_null() || out_len.is_null() {
+            return Err(EngineError::invalid_arg(
+                "out_buf and out_len must not be null",
+            ));
+        }
+        let text = read_required_str(text_utf8, "text_utf8")?;
+        let voice = read_optional_str(voice_utf8, "voice_utf8")?;
+        let engine = &unsafe { &*handle }.engine;
+        let wav = engine.synthesize_mandarin_wav(
+            text,
+            SynthesisParams {
+                voice,
+                speed,
+                pitch_shift,
+                seed,
+            },
+        )?;
+        write_wav_out(wav, out_buf, out_len)
+    }));
+
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            record_error(&err.message, err_out);
+            err.code as i32
+        }
+        Err(_) => {
+            record_error("internal panic in chibi_tts_synthesize_mandarin_wav", err_out);
+            ErrorCode::InternalPanic as i32
+        }
+    }
+}
+
+/// Synthesize UTF-8 Mandarin text to a 44-byte RIFF PCM_16 mono WAV buffer and a JSON array of
+/// frame-accurate UTF-16 timing spans.
+///
+/// Returns 0 on success, or a non-zero error code on failure.
+/// On success, caller owns `*out_buf` (freed with `chibi_tts_free_buffer`) and `*out_timings_json`
+/// (freed with `chibi_tts_free_string`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chibi_tts_synthesize_mandarin_with_timestamps(
+    handle: *const ChibiTtsHandle,
+    text_utf8: *const c_char,
+    voice_utf8: *const c_char,
+    speed: f32,
+    pitch_shift: f32,
+    seed: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+    out_timings_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    clear_error(err_out);
+    if !out_buf.is_null() {
+        unsafe { *out_buf = ptr::null_mut() };
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    if !out_timings_json.is_null() {
+        unsafe { *out_timings_json = ptr::null_mut() };
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), EngineError> {
+        if handle.is_null() {
+            return Err(EngineError::invalid_arg("handle must not be null"));
+        }
+        if out_buf.is_null() || out_len.is_null() || out_timings_json.is_null() {
+            return Err(EngineError::invalid_arg(
+                "out_buf, out_len, and out_timings_json must not be null",
+            ));
+        }
+        let text = read_required_str(text_utf8, "text_utf8")?;
+        let voice = read_optional_str(voice_utf8, "voice_utf8")?;
+        let engine = &unsafe { &*handle }.engine;
+        let out = engine.synthesize_mandarin_with_timestamps(
+            text,
+            SynthesisParams {
+                voice,
+                speed,
+                pitch_shift,
+                seed,
+            },
+        )?;
+        write_wav_and_timings_out(out, out_buf, out_len, out_timings_json)
+    }));
+
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            record_error(&err.message, err_out);
+            err.code as i32
+        }
+        Err(_) => {
+            record_error(
+                "internal panic in chibi_tts_synthesize_mandarin_with_timestamps",
                 err_out,
             );
             ErrorCode::InternalPanic as i32
@@ -608,6 +770,49 @@ mod tests {
                 &mut err,
             );
             assert_eq!(rc_l1, ErrorCode::InvalidArgument as i32);
+            assert!(buf.is_null());
+            assert_eq!(len, 0);
+            assert!(timings.is_null());
+            assert!(!err.is_null());
+            chibi_tts_free_string(err);
+
+            let zh_handle = chibi_tts_create_mandarin(ptr::null(), ptr::null(), &mut err);
+            assert!(zh_handle.is_null());
+            assert!(!err.is_null());
+            assert!(CStr::from_ptr(err).to_str().unwrap().contains("tts_gguf_path"));
+            chibi_tts_free_string(err);
+
+            let zh_text = CString::new("你好世界").unwrap();
+            let rc_zh_wav = chibi_tts_synthesize_mandarin_wav(
+                ptr::null(),
+                zh_text.as_ptr(),
+                ptr::null(),
+                1.0,
+                0.0,
+                0,
+                &mut buf,
+                &mut len,
+                &mut err,
+            );
+            assert_eq!(rc_zh_wav, ErrorCode::InvalidArgument as i32);
+            assert!(buf.is_null());
+            assert_eq!(len, 0);
+            assert!(!err.is_null());
+            chibi_tts_free_string(err);
+
+            let rc_zh_ts = chibi_tts_synthesize_mandarin_with_timestamps(
+                ptr::null(),
+                zh_text.as_ptr(),
+                ptr::null(),
+                1.0,
+                0.0,
+                0,
+                &mut buf,
+                &mut len,
+                &mut timings,
+                &mut err,
+            );
+            assert_eq!(rc_zh_ts, ErrorCode::InvalidArgument as i32);
             assert!(buf.is_null());
             assert_eq!(len, 0);
             assert!(timings.is_null());
