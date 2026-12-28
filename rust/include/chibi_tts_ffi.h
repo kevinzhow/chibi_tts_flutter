@@ -27,6 +27,14 @@ ChibiTtsHandle* chibi_tts_create(
     char** err_out
 );
 
+/* Create a Mandarin engine (requires a zh-l1-1 TTS GGUF).
+ * mili_yomi_zh_gguf_path may be NULL for rule-only Mandarin frontend. */
+ChibiTtsHandle* chibi_tts_create_mandarin(
+    const char* tts_gguf_path,
+    const char* mili_yomi_zh_gguf_path,
+    char** err_out
+);
+
 int32_t chibi_tts_synthesize_wav(
     const ChibiTtsHandle* handle,
     const char* text_utf8,
@@ -36,6 +44,32 @@ int32_t chibi_tts_synthesize_wav(
     uint32_t seed,
     uint8_t** out_buf,
     size_t* out_len,
+    char** err_out
+);
+
+int32_t chibi_tts_synthesize_mandarin_wav(
+    const ChibiTtsHandle* handle,
+    const char* text_utf8,
+    const char* voice_utf8,
+    float speed,
+    float pitch_shift,
+    uint32_t seed,
+    uint8_t** out_buf,
+    size_t* out_len,
+    char** err_out
+);
+
+/* Caller frees *out_buf with chibi_tts_free_buffer and *out_timings_json with chibi_tts_free_string. */
+int32_t chibi_tts_synthesize_mandarin_with_timestamps(
+    const ChibiTtsHandle* handle,
+    const char* text_utf8,
+    const char* voice_utf8,
+    float speed,
+    float pitch_shift,
+    uint32_t seed,
+    uint8_t** out_buf,
+    size_t* out_len,
+    char** out_timings_json,
     char** err_out
 );
 

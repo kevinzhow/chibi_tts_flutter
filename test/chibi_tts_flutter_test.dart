@@ -204,8 +204,22 @@ void main() {
         () => stub.ChibiTtsEngine.create(paths),
         throwsUnsupportedError,
       );
+      expect(
+        () => stub.ChibiTtsEngine.createMandarin(
+          ttsGgufPath: '/nonexistent/zh.gguf',
+          miliYomiZhGgufPath: '/nonexistent/mili_yomi_zh.gguf',
+        ),
+        throwsUnsupportedError,
+      );
       await expectLater(
         stub.ChibiTtsWorker.start(paths),
+        throwsUnsupportedError,
+      );
+      await expectLater(
+        stub.ChibiTtsWorker.startMandarin(
+          ttsGgufPath: '/nonexistent/zh.gguf',
+          miliYomiZhGgufPath: '/nonexistent/mili_yomi_zh.gguf',
+        ),
         throwsUnsupportedError,
       );
     });
@@ -241,6 +255,41 @@ void main() {
               ttsGgufPath: '/nonexistent/chibi-tts.gguf',
               yomiGgufPath: '/nonexistent/chibi-yomi.gguf',
             ),
+            libraryPath: effectiveLibPath,
+          ),
+          throwsA(
+            isA<ChibiTtsException>()
+                .having((e) => e.code, 'code', equals(2))
+                .having((e) => e.message, 'message', isNotEmpty),
+          ),
+        );
+      },
+    );
+
+    test(
+      'ChibiTtsEngine.createMandarin returns ChibiTtsException(code: 2) for missing GGUF paths',
+      () {
+        expect(
+          () => ChibiTtsEngine.createMandarin(
+            ttsGgufPath: '/nonexistent/mili-tts-zh.gguf',
+            libraryPath: effectiveLibPath,
+          ),
+          throwsA(
+            isA<ChibiTtsException>()
+                .having((e) => e.code, 'code', equals(2))
+                .having((e) => e.message, 'message', isNotEmpty),
+          ),
+        );
+      },
+    );
+
+    test(
+      'ChibiTtsWorker.startMandarin returns ChibiTtsException(code: 2) for missing GGUF paths',
+      () async {
+        await expectLater(
+          ChibiTtsWorker.startMandarin(
+            ttsGgufPath: '/nonexistent/mili-tts-zh.gguf',
+            miliYomiZhGgufPath: '/nonexistent/mili-yomi-zh.gguf',
             libraryPath: effectiveLibPath,
           ),
           throwsA(
@@ -726,4 +775,187 @@ void main() {
       },
     );
   }, skip: zhSkipReason);
+
+  void assertMandarinTimings(String text, ChibiTtsSynthesisResult result) {
+    _assertValidPcm16MonoWav(result, expectedSampleRate: 24000);
+    expect(result.timings, isNotEmpty);
+    final totalMs = result.duration.inMilliseconds;
+    for (var i = 0; i < result.timings.length; i++) {
+      final span = result.timings[i];
+      expect(span.utf16Start, greaterThanOrEqualTo(0));
+      expect(span.utf16Start, lessThan(span.utf16End));
+      expect(span.utf16End, lessThanOrEqualTo(text.length));
+      expect(
+        text.substring(span.utf16Start, span.utf16End),
+        equals(span.text),
+      );
+      expect(span.startMs, lessThanOrEqualTo(span.endMs));
+      expect(span.endMs, lessThanOrEqualTo(totalMs));
+      if (i > 0) {
+        final prev = result.timings[i - 1];
+        expect(prev.endMs, lessThanOrEqualTo(span.startMs));
+        expect(prev.utf16End, lessThanOrEqualTo(span.utf16Start));
+      }
+    }
+    expect(result.timings.last.endMs, lessThanOrEqualTo(totalMs));
+  }
+
+  group('real-model Mandarin rule-only frontend synthesis and timestamps', () {
+    ChibiTtsWorker? mandarinWorker;
+
+    setUpAll(() async {
+      mandarinWorker = await ChibiTtsWorker.startMandarin(
+        ttsGgufPath: zhGguf!,
+        libraryPath: effectiveLibPath,
+      );
+    });
+
+    tearDownAll(() async {
+      await mandarinWorker?.dispose();
+    });
+
+    test('synthesizes multi-sentence Mandarin with emoji, dates, and exact UTF-16 timestamps', () async {
+      expect(mandarinWorker!.sampleRate, equals(24000));
+      expect(mandarinWorker!.voices, contains('tsukuyomi_zh'));
+
+      const text = '😀你好，今天是2026年12月28日！天气真不错，我们去公园散步吧？';
+      const opts = ChibiTtsSynthesisOptions(voice: '', seed: 42);
+
+      final wavOnly = await mandarinWorker!.synthesizeMandarin(
+        text,
+        options: opts,
+      );
+      _assertValidPcm16MonoWav(wavOnly, expectedSampleRate: 24000);
+
+      final result = await mandarinWorker!.synthesizeMandarinWithTimestamps(
+        text,
+        options: opts,
+      );
+      assertMandarinTimings(text, result);
+      expect(result.wavBytes, equals(wavOnly.wavBytes));
+
+      const sentence1 = '😀你好，今天是2026年12月28日！';
+      final s1Result = await mandarinWorker!.synthesizeMandarinWithTimestamps(
+        sentence1,
+        options: opts,
+      );
+      final firstS2 = result.timings.firstWhere(
+        (s) => s.utf16Start >= sentence1.length,
+      );
+      expect(
+        firstS2.startMs,
+        greaterThanOrEqualTo(s1Result.duration.inMilliseconds),
+      );
+
+      final syncEngine = ChibiTtsEngine.createMandarin(
+        ttsGgufPath: zhGguf!,
+        libraryPath: effectiveLibPath,
+      );
+      try {
+        final syncResult = syncEngine.synthesizeMandarinWithTimestamps(
+          text,
+          options: opts,
+        );
+        expect(syncResult.timings, equals(result.timings));
+        expect(syncResult.duration, equals(result.duration));
+      } finally {
+        syncEngine.dispose();
+      }
+    });
+
+    test('rejects unpronounceable Mandarin text and bad mili-yomi-zh path', () async {
+      await expectLater(
+        mandarinWorker!.synthesizeMandarin('。。。'),
+        throwsA(
+          isA<ChibiTtsException>().having((e) => e.code, 'code', equals(3)),
+        ),
+      );
+      await expectLater(
+        ChibiTtsWorker.startMandarin(
+          ttsGgufPath: zhGguf!,
+          miliYomiZhGgufPath: '/nonexistent/mili_yomi_zh.gguf',
+          libraryPath: effectiveLibPath,
+        ),
+        throwsA(
+          isA<ChibiTtsException>().having((e) => e.code, 'code', equals(2)),
+        ),
+      );
+    });
+  }, skip: zhSkipReason);
+
+  final miliYomiZhGguf =
+      Platform.environment['CHIBI_TTS_TEST_MILI_YOMI_ZH_GGUF'];
+  final neuralZhSkipReason = (zhGguf == null ||
+          zhGguf.isEmpty ||
+          miliYomiZhGguf == null ||
+          miliYomiZhGguf.isEmpty)
+      ? 'Set CHIBI_TTS_TEST_ZH_GGUF and CHIBI_TTS_TEST_MILI_YOMI_ZH_GGUF to run neural Mandarin tests.'
+      : null;
+
+  group('real-model Mandarin neural mili-yomi-zh synthesis and timestamps', () {
+    ChibiTtsWorker? neuralWorker;
+
+    setUpAll(() async {
+      neuralWorker = await ChibiTtsWorker.startMandarin(
+        ttsGgufPath: zhGguf!,
+        miliYomiZhGgufPath: miliYomiZhGguf,
+        libraryPath: effectiveLibPath,
+      );
+    });
+
+    tearDownAll(() async {
+      await neuralWorker?.dispose();
+    });
+
+    test('synthesizes polyphone and multi-sentence Mandarin with exact UTF-16 timestamps', () async {
+      expect(neuralWorker!.sampleRate, equals(24000));
+      expect(neuralWorker!.voices, contains('tsukuyomi_zh'));
+
+      const text =
+          '😀2026年12月28日，这把吉他弹得真好听，不是子弹！他把空调温度调低，准备调查原因。';
+      const opts = ChibiTtsSynthesisOptions(voice: '', seed: 42);
+
+      final wavOnly = await neuralWorker!.synthesizeMandarin(
+        text,
+        options: opts,
+      );
+      _assertValidPcm16MonoWav(wavOnly, expectedSampleRate: 24000);
+
+      final result = await neuralWorker!.synthesizeMandarinWithTimestamps(
+        text,
+        options: opts,
+      );
+      assertMandarinTimings(text, result);
+      expect(result.wavBytes, equals(wavOnly.wavBytes));
+
+      const sentence1 = '😀2026年12月28日，这把吉他弹得真好听，不是子弹！';
+      final s1Result = await neuralWorker!.synthesizeMandarinWithTimestamps(
+        sentence1,
+        options: opts,
+      );
+      final firstS2 = result.timings.firstWhere(
+        (s) => s.utf16Start >= sentence1.length,
+      );
+      expect(
+        firstS2.startMs,
+        greaterThanOrEqualTo(s1Result.duration.inMilliseconds),
+      );
+
+      final syncEngine = ChibiTtsEngine.createMandarin(
+        ttsGgufPath: zhGguf!,
+        miliYomiZhGgufPath: miliYomiZhGguf,
+        libraryPath: effectiveLibPath,
+      );
+      try {
+        final syncResult = syncEngine.synthesizeMandarinWithTimestamps(
+          text,
+          options: opts,
+        );
+        expect(syncResult.timings, equals(result.timings));
+        expect(syncResult.duration, equals(result.duration));
+      } finally {
+        syncEngine.dispose();
+      }
+    });
+  }, skip: neuralZhSkipReason);
 }

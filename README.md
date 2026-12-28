@@ -1,8 +1,8 @@
 # chibi_tts_flutter
 
-Pure-Rust offline Japanese neural text-to-speech for Dart and Flutter.
+Pure-Rust offline Japanese and Mandarin neural text-to-speech for Dart and Flutter.
 
-`chibi_tts_flutter` wraps `chibi-yomi` and `chibi-tts` behind a C ABI (`chibi_tts_ffi`) and compiles the native library automatically through Dart Native Assets (`hook/build.dart` and `native_toolchain_rust`). The package has no C++ runtime dependencies, no `sdk: flutter` dependency, and ships a web-safe stub when `dart:ffi` is unavailable. Android builds link with 16 KB ELF page alignment via `rust/.cargo/config.toml`.
+`chibi_tts_flutter` wraps `chibi-yomi`, `zh_frontend` (with optional `mili-yomi-zh` neural polyphone disambiguation), and `chibi-tts` behind a C ABI (`chibi_tts_ffi`). Dart Native Assets (`hook/build.dart` and `native_toolchain_rust`) compile the native library automatically. The package has no C++ runtime dependencies, has no `sdk: flutter` dependency, and ships a web-safe stub when `dart:ffi` is unavailable. Android builds link with 16 KB ELF page alignment via `rust/.cargo/config.toml`.
 
 ## Installation
 
@@ -57,6 +57,32 @@ Future<void> main() async {
 
 For synchronous scripts or custom isolate management, use `ChibiTtsEngine.create(...)` directly.
 
+## Mandarin quick start
+
+Pass a `zh-l1-1` TTS GGUF file to `ChibiTtsWorker.startMandarin` to run the built-in rule-based `zh_frontend`. Pass `miliYomiZhGgufPath` as well to enable neural polyphone disambiguation and prosodic breaks with `mili-yomi-zh`.
+
+```dart
+import 'package:chibi_tts_flutter/chibi_tts_flutter.dart';
+
+Future<void> main() async {
+	final worker = await ChibiTtsWorker.startMandarin(
+		ttsGgufPath: '/path/to/mili-tts-zh.gguf',
+		miliYomiZhGgufPath: '/path/to/mili-yomi-zh.gguf', // Omit for rule-only mode.
+	);
+
+	try {
+		final result = await worker.synthesizeMandarinWithTimestamps(
+			'今天是2026年12月28日，我去银行办理业务。',
+		);
+		print('Synthesized ${result.duration.inMilliseconds} ms with ${result.timings.length} spans');
+	} finally {
+		await worker.dispose();
+	}
+}
+```
+
+For synchronous calls, use `ChibiTtsEngine.createMandarin(...)` with `synthesizeMandarin` or `synthesizeMandarinWithTimestamps`.
+
 ## Layer-1 synthesis
 
 If your application runs its own Japanese reading and pitch accent frontend, pass pre-tokenized `ja-l1-1` symbols and pitch marks to `synthesizeLayer1Wav`.
@@ -108,6 +134,18 @@ To run the full synthesis and benchmark suite against local model files, set `CH
 ```bash
 CHIBI_TTS_TEST_MODEL_DIR=/path/to/models cargo test --manifest-path rust/Cargo.toml --workspace
 CHIBI_TTS_TEST_MODEL_DIR=/path/to/models dart test -r expanded
+```
+
+To run the Mandarin `zh-l1-1` and `mili-yomi-zh` integration tests, set `CHIBI_TTS_TEST_ZH_GGUF` and optionally `CHIBI_TTS_TEST_MILI_YOMI_ZH_GGUF`:
+
+```bash
+CHIBI_TTS_TEST_ZH_GGUF=/path/to/mili-tts-zh.gguf \
+CHIBI_TTS_TEST_MILI_YOMI_ZH_GGUF=/path/to/mili-yomi-zh.gguf \
+cargo test --manifest-path rust/Cargo.toml --workspace
+
+CHIBI_TTS_TEST_ZH_GGUF=/path/to/mili-tts-zh.gguf \
+CHIBI_TTS_TEST_MILI_YOMI_ZH_GGUF=/path/to/mili-yomi-zh.gguf \
+dart test -r expanded
 ```
 
 ## License and attribution
