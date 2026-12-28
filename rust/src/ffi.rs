@@ -4,7 +4,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
 
-use crate::engine::{ChibiEngine, EngineError, ErrorCode, SynthesisParams};
+use crate::engine::{
+    ChibiEngine, EngineError, ErrorCode, Layer1Span, SynthesisOutput, SynthesisParams,
+};
 
 pub struct ChibiTtsHandle {
     engine: ChibiEngine,
@@ -78,8 +80,35 @@ fn write_wav_out(
     Ok(())
 }
 
+fn write_wav_and_timings_out(
+    out: SynthesisOutput,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+    out_timings_json: *mut *mut c_char,
+) -> Result<(), EngineError> {
+    if out_buf.is_null() || out_len.is_null() || out_timings_json.is_null() {
+        return Err(EngineError::invalid_arg(
+            "out_buf, out_len, and out_timings_json must not be null",
+        ));
+    }
+    let json = serde_json::to_string(&out.timings)
+        .map_err(|e| EngineError::synthesis(format!("failed to serialize timings JSON: {e}")))?;
+    let json_cstr = sanitize_cstring(&json);
+    let mut boxed = out.wav.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
+    unsafe {
+        *out_buf = ptr;
+        *out_len = len;
+        *out_timings_json = json_cstr.into_raw();
+    }
+    Ok(())
+}
+
 /// Create a new Chibi TTS engine handle from GGUF + dictionary file paths.
 ///
+/// `yomi_gguf_path` may be null for layer-1-only synthesis (e.g. `zh-l1-1`).
 /// `words_tsv_path` and `err_out` may be null.
 /// Returns null on failure and writes a newly allocated error string to `*err_out` (if non-null)
 /// as well as the thread-local last error.
@@ -93,11 +122,11 @@ pub unsafe extern "C" fn chibi_tts_create(
     clear_error(err_out);
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<ChibiEngine, EngineError> {
         let tts_path = read_required_str(tts_gguf_path, "tts_gguf_path")?;
-        let yomi_path = read_required_str(yomi_gguf_path, "yomi_gguf_path")?;
+        let yomi_path = read_optional_str(yomi_gguf_path, "yomi_gguf_path")?;
         let words_path = read_optional_str(words_tsv_path, "words_tsv_path")?;
-        ChibiEngine::from_paths(
+        ChibiEngine::from_paths_optional(
             Path::new(tts_path),
-            Path::new(yomi_path),
+            yomi_path.map(Path::new),
             words_path.map(Path::new),
         )
     }));
@@ -254,6 +283,174 @@ pub unsafe extern "C" fn chibi_tts_synthesize_layer1_wav(
     }
 }
 
+/// Synthesize UTF-8 Japanese text to a 44-byte RIFF PCM_16 mono WAV buffer and a JSON array of
+/// frame-accurate UTF-16 timing spans.
+///
+/// Returns 0 on success, or a non-zero error code on failure.
+/// On success, caller owns `*out_buf` (freed with `chibi_tts_free_buffer`) and `*out_timings_json`
+/// (freed with `chibi_tts_free_string`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chibi_tts_synthesize_wav_with_timestamps(
+    handle: *const ChibiTtsHandle,
+    text_utf8: *const c_char,
+    voice_utf8: *const c_char,
+    speed: f32,
+    pitch_shift: f32,
+    seed: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+    out_timings_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    clear_error(err_out);
+    if !out_buf.is_null() {
+        unsafe { *out_buf = ptr::null_mut() };
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    if !out_timings_json.is_null() {
+        unsafe { *out_timings_json = ptr::null_mut() };
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), EngineError> {
+        if handle.is_null() {
+            return Err(EngineError::invalid_arg("handle must not be null"));
+        }
+        if out_buf.is_null() || out_len.is_null() || out_timings_json.is_null() {
+            return Err(EngineError::invalid_arg(
+                "out_buf, out_len, and out_timings_json must not be null",
+            ));
+        }
+        let text = read_required_str(text_utf8, "text_utf8")?;
+        let voice = read_optional_str(voice_utf8, "voice_utf8")?;
+        let engine = &unsafe { &*handle }.engine;
+        let out = engine.synthesize_with_timestamps(
+            text,
+            SynthesisParams {
+                voice,
+                speed,
+                pitch_shift,
+                seed,
+            },
+        )?;
+        write_wav_and_timings_out(out, out_buf, out_len, out_timings_json)
+    }));
+
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            record_error(&err.message, err_out);
+            err.code as i32
+        }
+        Err(_) => {
+            record_error(
+                "internal panic in chibi_tts_synthesize_wav_with_timestamps",
+                err_out,
+            );
+            ErrorCode::InternalPanic as i32
+        }
+    }
+}
+
+/// Synthesize pre-tokenized layer-1 (`ja-l1-1`, `zh-l1-1`, etc.) symbols and pitch marks to a WAV
+/// buffer and a JSON array of frame-accurate UTF-16 timing spans for caller-supplied `Layer1Span`s.
+///
+/// `symbols_json_utf8` is a JSON array of `symbol_count` strings (so symbols such as `,` are
+/// unambiguous). `spans_json_utf8` may be null or empty.
+/// On success, caller owns `*out_buf` (freed with `chibi_tts_free_buffer`) and `*out_timings_json`
+/// (freed with `chibi_tts_free_string`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chibi_tts_synthesize_layer1_with_timestamps(
+    handle: *const ChibiTtsHandle,
+    symbols_json_utf8: *const c_char,
+    pitch_ptr: *const u8,
+    symbol_count: usize,
+    spans_json_utf8: *const c_char,
+    voice_utf8: *const c_char,
+    speed: f32,
+    pitch_shift: f32,
+    seed: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+    out_timings_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    clear_error(err_out);
+    if !out_buf.is_null() {
+        unsafe { *out_buf = ptr::null_mut() };
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    if !out_timings_json.is_null() {
+        unsafe { *out_timings_json = ptr::null_mut() };
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), EngineError> {
+        if handle.is_null() {
+            return Err(EngineError::invalid_arg("handle must not be null"));
+        }
+        if out_buf.is_null() || out_len.is_null() || out_timings_json.is_null() {
+            return Err(EngineError::invalid_arg(
+                "out_buf, out_len, and out_timings_json must not be null",
+            ));
+        }
+        if symbol_count == 0 {
+            return Err(EngineError::invalid_arg("symbol_count must be > 0"));
+        }
+        if pitch_ptr.is_null() {
+            return Err(EngineError::invalid_arg("pitch_ptr must not be null"));
+        }
+        let symbols_json = read_required_str(symbols_json_utf8, "symbols_json_utf8")?;
+        let symbols: Vec<String> = serde_json::from_str(symbols_json).map_err(|e| {
+            EngineError::invalid_arg(format!("symbols_json_utf8 must be a JSON string array: {e}"))
+        })?;
+        if symbols.len() != symbol_count {
+            return Err(EngineError::invalid_arg(format!(
+                "symbols_json_utf8 has {} symbols, expected symbol_count={symbol_count}",
+                symbols.len()
+            )));
+        }
+        let spans: Vec<Layer1Span> = match read_optional_str(spans_json_utf8, "spans_json_utf8")? {
+            Some(raw) => serde_json::from_str(raw).map_err(|e| {
+                EngineError::invalid_arg(format!("spans_json_utf8 must be a JSON span array: {e}"))
+            })?,
+            None => Vec::new(),
+        };
+        let pitch = unsafe { std::slice::from_raw_parts(pitch_ptr, symbol_count) };
+        let voice = read_optional_str(voice_utf8, "voice_utf8")?;
+        let engine = &unsafe { &*handle }.engine;
+        let out = engine.synthesize_layer1_with_timestamps(
+            &symbols,
+            pitch,
+            &spans,
+            SynthesisParams {
+                voice,
+                speed,
+                pitch_shift,
+                seed,
+            },
+        )?;
+        write_wav_and_timings_out(out, out_buf, out_len, out_timings_json)
+    }));
+
+    match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            record_error(&err.message, err_out);
+            err.code as i32
+        }
+        Err(_) => {
+            record_error(
+                "internal panic in chibi_tts_synthesize_layer1_with_timestamps",
+                err_out,
+            );
+            ErrorCode::InternalPanic as i32
+        }
+    }
+}
+
 /// Return the loaded TTS model's sample rate in Hz (e.g. 24000), or 0 on invalid handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn chibi_tts_sample_rate(handle: *const ChibiTtsHandle) -> i32 {
@@ -372,6 +569,50 @@ mod tests {
             chibi_tts_free_buffer(ptr::null_mut(), 0);
             chibi_tts_free_string(ptr::null_mut());
             chibi_tts_destroy(ptr::null_mut());
+
+            let mut timings: *mut c_char = ptr::null_mut();
+            let rc_ts = chibi_tts_synthesize_wav_with_timestamps(
+                ptr::null(),
+                text.as_ptr(),
+                ptr::null(),
+                1.0,
+                0.0,
+                0,
+                &mut buf,
+                &mut len,
+                &mut timings,
+                &mut err,
+            );
+            assert_eq!(rc_ts, ErrorCode::InvalidArgument as i32);
+            assert!(buf.is_null());
+            assert_eq!(len, 0);
+            assert!(timings.is_null());
+            assert!(!err.is_null());
+            chibi_tts_free_string(err);
+
+            let syms_json = CString::new(r#"["<bos>","a","<eos>"]"#).unwrap();
+            let pitch = [0u8, 1, 0];
+            let rc_l1 = chibi_tts_synthesize_layer1_with_timestamps(
+                ptr::null(),
+                syms_json.as_ptr(),
+                pitch.as_ptr(),
+                pitch.len(),
+                ptr::null(),
+                ptr::null(),
+                1.0,
+                0.0,
+                0,
+                &mut buf,
+                &mut len,
+                &mut timings,
+                &mut err,
+            );
+            assert_eq!(rc_l1, ErrorCode::InvalidArgument as i32);
+            assert!(buf.is_null());
+            assert_eq!(len, 0);
+            assert!(timings.is_null());
+            assert!(!err.is_null());
+            chibi_tts_free_string(err);
         }
     }
 }
