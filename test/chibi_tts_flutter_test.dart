@@ -637,11 +637,17 @@ void main() {
 
     test('loads without yomi and rejects raw text synthesis cleanly', () async {
       expect(zhWorker!.sampleRate, equals(24000));
-      expect(zhWorker!.voices, contains('tsukuyomi_zh'));
+      expect(
+        zhWorker!.voices,
+        anyOf(contains('suqing'), contains('luchuan')),
+      );
+      final zhVoice = zhWorker!.voices.firstWhere(
+        (v) => v == 'suqing' || v == 'luchuan',
+      );
       await expectLater(
         zhWorker!.synthesizeWithTimestamps(
           'こんにちは',
-          options: const ChibiTtsSynthesisOptions(voice: 'tsukuyomi_zh'),
+          options: ChibiTtsSynthesisOptions(voice: zhVoice),
         ),
         throwsA(
           isA<ChibiTtsException>().having((e) => e.code, 'code', equals(1)),
@@ -741,12 +747,15 @@ void main() {
           ),
         ];
 
+        final zhVoice = zhWorker!.voices.firstWhere(
+          (v) => v == 'suqing' || v == 'luchuan',
+        );
         final result = await zhWorker!.synthesizeLayer1WithTimestamps(
           symbols,
           pitch,
           spans: spans,
-          options: const ChibiTtsSynthesisOptions(
-            voice: 'tsukuyomi_zh',
+          options: ChibiTtsSynthesisOptions(
+            voice: zhVoice,
             seed: 42,
           ),
         );
@@ -816,7 +825,10 @@ void main() {
 
     test('synthesizes multi-sentence Mandarin with emoji, dates, and exact UTF-16 timestamps', () async {
       expect(mandarinWorker!.sampleRate, equals(24000));
-      expect(mandarinWorker!.voices, contains('tsukuyomi_zh'));
+      expect(
+        mandarinWorker!.voices,
+        anyOf(contains('suqing'), contains('luchuan')),
+      );
 
       const text = '😀你好，今天是2026年12月28日！天气真不错，我们去公园散步吧？';
       const opts = ChibiTtsSynthesisOptions(voice: '', seed: 42);
@@ -909,7 +921,10 @@ void main() {
 
     test('synthesizes polyphone and multi-sentence Mandarin with exact UTF-16 timestamps', () async {
       expect(neuralWorker!.sampleRate, equals(24000));
-      expect(neuralWorker!.voices, contains('tsukuyomi_zh'));
+      expect(
+        neuralWorker!.voices,
+        anyOf(contains('suqing'), contains('luchuan')),
+      );
 
       const text =
           '😀2026年12月28日，这把吉他弹得真好听，不是子弹！他把空调温度调低，准备调查原因。';

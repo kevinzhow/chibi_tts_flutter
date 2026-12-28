@@ -1393,7 +1393,17 @@ mod tests {
 
         assert_eq!(engine.input_layout(), "zh-l1-1");
         assert_eq!(engine.hop(), 256);
-        assert!(engine.voices().iter().any(|v| v == "tsukuyomi_zh"));
+        let zh_voice = engine
+            .voices()
+            .iter()
+            .find(|v| v.as_str() == "suqing" || v.as_str() == "luchuan")
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected Apache-2.0 Mandarin voice (suqing or luchuan), got {:?}",
+                    engine.voices()
+                )
+            })
+            .clone();
 
         let err = engine
             .synthesize_with_timestamps("こんにちは", SynthesisParams::default())
@@ -1425,7 +1435,7 @@ mod tests {
                 &pitch,
                 &spans,
                 SynthesisParams {
-                    voice: Some("tsukuyomi_zh"),
+                    voice: Some(zh_voice.as_str()),
                     speed: 1.0,
                     pitch_shift: 0.0,
                     seed: 42,
