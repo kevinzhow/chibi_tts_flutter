@@ -36,7 +36,7 @@ chibi-tts.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 unicode-normalization = "0.1"
-zh_frontend = { git = "https://github.com/kevinzhow/mili-tts.git", rev = "0d834a4ce7dfbe659abfd2414897923bcb2fdaee", features = ["neural-yomi"] }
+zh_frontend = { git = "https://github.com/kevinzhow/mili-tts.git", rev = "b96567fbcaa676de8bc70fb7a38beb3b4543940b", features = ["neural-yomi"] }
 
 [patch."https://github.com/kevinzhow/chibi_tts_flutter.git"]
 chibi-core = { path = "crates/core" }
