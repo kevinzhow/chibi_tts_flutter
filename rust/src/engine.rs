@@ -269,6 +269,103 @@ struct TrackedUtterance {
     utt_utf16_span: Option<(u32, u32)>,
 }
 
+struct MandarinUtterance {
+    input: ModelInput,
+    symbols: Vec<String>,
+    symbol_spans: Vec<Option<zh_frontend::TextSpan>>,
+}
+
+fn mandarin_terminal_silence_sec(symbols: &[String]) -> f32 {
+    let mark = if symbols.len() >= 2 {
+        symbols[symbols.len() - 2].as_str()
+    } else {
+        return 0.0;
+    };
+    match mark {
+        "." | "!" | "?" | "…" => 0.50,
+        "," => 0.25,
+        _ => 0.0,
+    }
+}
+
+fn mandarin_inter_sentence_silence_sec(
+    original_text: &str,
+    cur_symbols: &[String],
+    cur_spans: &[Option<zh_frontend::TextSpan>],
+    next_spans: Option<&[Option<zh_frontend::TextSpan>]>,
+    speed: f32,
+) -> f32 {
+    let Some(next_spans) = next_spans else {
+        return 0.0;
+    };
+    let Some(next_char_start) = next_spans.iter().flatten().next().map(|s| s.char_start) else {
+        return 0.0;
+    };
+    let cur_char_end = cur_spans
+        .iter()
+        .rev()
+        .flatten()
+        .next()
+        .map(|s| s.char_end);
+
+    let base_sec = if let Some(cur_end) = cur_char_end {
+        if cur_end <= next_char_start
+            && original_text
+                .chars()
+                .skip(cur_end)
+                .take(next_char_start - cur_end)
+                .any(|c| c == '\n' || c == '\r')
+        {
+            0.75
+        } else {
+            mandarin_terminal_silence_sec(cur_symbols)
+        }
+    } else {
+        mandarin_terminal_silence_sec(cur_symbols)
+    };
+
+    if base_sec <= 0.0 {
+        return 0.0;
+    }
+    base_sec / speed.max(0.25)
+}
+
+fn adaptive_trailing_silence_frames(
+    audio: &[f32],
+    target_sec: f32,
+    sample_rate: u32,
+    hop: usize,
+) -> usize {
+    if target_sec <= 0.0 || sample_rate == 0 || hop == 0 {
+        return 0;
+    }
+    let window_size = ((sample_rate as usize) / 100).max(1);
+    let mut last_audible_end: usize = 0;
+    let mut at = 0usize;
+    while at < audio.len() {
+        let end = (at + window_size).min(audio.len());
+        let sum_sq: f64 = audio[at..end]
+            .iter()
+            .map(|&s| {
+                let v = s as f64;
+                v * v
+            })
+            .sum();
+        let rms = (sum_sq / (end - at) as f64).sqrt();
+        if rms > 0.01 {
+            last_audible_end = at + window_size;
+        }
+        at += window_size;
+    }
+    let target_end = last_audible_end as f64 + (target_sec as f64) * (sample_rate as f64);
+    let deficit = target_end - (audio.len() as f64);
+    if deficit <= 0.0 {
+        0
+    } else {
+        (deficit / (hop as f64)).ceil() as usize
+    }
+}
+
 pub struct ChibiEngine {
     tts: ManuallyDrop<TtsModel<'static>>,
     yomi: ManuallyDrop<Option<YomiModel<'static>>>,
@@ -503,19 +600,44 @@ impl ChibiEngine {
         let mut alignments: Vec<(Vec<Option<zh_frontend::TextSpan>>, Vec<usize>)> =
             Vec::with_capacity(utterances.len());
 
-        for (input, symbol_spans) in utterances {
-            let out = self
+        for i in 0..utterances.len() {
+            let mut out = self
                 .tts
-                .synthesize::<String>(&input.ids, &input.stress, &options, None, None, Ok)
+                .synthesize::<String>(
+                    &utterances[i].input.ids,
+                    &utterances[i].input.stress,
+                    &options,
+                    None,
+                    None,
+                    Ok,
+                )
                 .map_err(EngineError::synthesis)?;
             if out.audio.iter().any(|s| !s.is_finite()) {
                 return Err(EngineError::synthesis(
                     "synthesized audio contained a non-finite sample",
                 ));
             }
+
+            let next_spans = utterances.get(i + 1).map(|u| u.symbol_spans.as_slice());
+            let target_sec = mandarin_inter_sentence_silence_sec(
+                text,
+                &utterances[i].symbols,
+                &utterances[i].symbol_spans,
+                next_spans,
+                options.speed,
+            );
+            let added_frames =
+                adaptive_trailing_silence_frames(&out.audio, target_sec, sample_rate, hop);
+
             audio.extend_from_slice(&out.audio);
+            if added_frames > 0 {
+                audio.resize(audio.len() + added_frames * hop, 0.0);
+                if let Some(last_dur) = out.durations.last_mut() {
+                    *last_dur += added_frames;
+                }
+            }
             global_frame_offset += out.durations.iter().sum::<usize>();
-            alignments.push((symbol_spans, out.durations));
+            alignments.push((utterances[i].symbol_spans.clone(), out.durations));
         }
 
         let duration_ms = frame_to_ms(global_frame_offset, hop, sample_rate);
@@ -560,7 +682,7 @@ impl ChibiEngine {
         &self,
         zh: &zh_frontend::ZhFrontend,
         slice: &zh_frontend::splitter::SentenceSlice,
-        out: &mut Vec<(ModelInput, Vec<Option<zh_frontend::TextSpan>>)>,
+        out: &mut Vec<MandarinUtterance>,
     ) -> Result<(), EngineError> {
         let mut fo = match &self.mili_yomi_zh {
             Some(yomi) => zh.to_zh_l1_with_spans_and_neural(&slice.text, yomi),
@@ -591,7 +713,11 @@ impl ChibiEngine {
         else {
             return Ok(());
         };
-        out.push((input, fo.symbol_spans));
+        out.push(MandarinUtterance {
+            input,
+            symbols: fo.symbols,
+            symbol_spans: fo.symbol_spans,
+        });
         Ok(())
     }
 
@@ -1184,6 +1310,233 @@ mod tests {
     }
 
     #[test]
+    fn mandarin_inter_sentence_silence_selection_and_speed_scaling() {
+        let mk_span = |s: usize, e: usize| {
+            Some(zh_frontend::TextSpan {
+                char_start: s,
+                char_end: e,
+                utf16_start: s,
+                utf16_end: e,
+            })
+        };
+        let s1_spans = vec![None, mk_span(0, 2), mk_span(2, 3), None];
+        let s2_spans_adjacent = vec![None, mk_span(3, 5), None];
+        let s2_spans_newline = vec![None, mk_span(4, 6), None];
+
+        // Newline between utterances takes precedence -> 0.75 s
+        let text_nl = "你好。\n再见";
+        let syms_period: Vec<String> = ["<bos>", "n", "i", ".", "<eos>"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(
+            (mandarin_inter_sentence_silence_sec(
+                text_nl,
+                &syms_period,
+                &s1_spans,
+                Some(&s2_spans_newline),
+                1.0
+            ) - 0.75)
+                .abs()
+                < 1e-6
+        );
+        // Speed scaling: speed = 2.0 halves target silence
+        assert!(
+            (mandarin_inter_sentence_silence_sec(
+                text_nl,
+                &syms_period,
+                &s1_spans,
+                Some(&s2_spans_newline),
+                2.0
+            ) - 0.375)
+                .abs()
+                < 1e-6
+        );
+
+        // Terminal punctuation (. ! ? …) -> 0.50 s (0.25 s at speed 2.0)
+        let text_same_line = "你好。再见";
+        for mark in [".", "!", "?", "…"] {
+            let syms: Vec<String> = ["<bos>", "n", "i", mark, "<eos>"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert!(
+                (mandarin_inter_sentence_silence_sec(
+                    text_same_line,
+                    &syms,
+                    &s1_spans,
+                    Some(&s2_spans_adjacent),
+                    1.0
+                ) - 0.50)
+                    .abs()
+                    < 1e-6,
+                "expected 0.50s for terminal {mark:?}"
+            );
+            assert!(
+                (mandarin_inter_sentence_silence_sec(
+                    text_same_line,
+                    &syms,
+                    &s1_spans,
+                    Some(&s2_spans_adjacent),
+                    2.0
+                ) - 0.25)
+                    .abs()
+                    < 1e-6
+            );
+        }
+
+        // Comma-split clause fallback -> 0.25 s (0.125 s at speed 2.0)
+        let syms_comma: Vec<String> = ["<bos>", "n", "i", ",", "<eos>"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(
+            (mandarin_inter_sentence_silence_sec(
+                text_same_line,
+                &syms_comma,
+                &s1_spans,
+                Some(&s2_spans_adjacent),
+                1.0
+            ) - 0.25)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (mandarin_inter_sentence_silence_sec(
+                text_same_line,
+                &syms_comma,
+                &s1_spans,
+                Some(&s2_spans_adjacent),
+                2.0
+            ) - 0.125)
+                .abs()
+                < 1e-6
+        );
+
+        // Non-punctuated end -> 0.0 s
+        let syms_plain: Vec<String> = ["<bos>", "n", "i", "<eos>"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            mandarin_inter_sentence_silence_sec(
+                text_same_line,
+                &syms_plain,
+                &s1_spans,
+                Some(&s2_spans_adjacent),
+                1.0
+            ),
+            0.0
+        );
+
+        // Final utterance (next_spans == None) -> always 0.0 s
+        assert_eq!(
+            mandarin_inter_sentence_silence_sec(text_nl, &syms_period, &s1_spans, None, 1.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn adaptive_trailing_silence_frames_pads_exact_hop_frames_and_is_idempotent() {
+        let sample_rate = 24_000u32;
+        let hop = 256usize;
+        // 0.90 s audible (21_600 samples) + 0.10 s trailing silence (2_400 samples) = 24_000 samples
+        let mut audio = vec![0.1f32; 21_600];
+        audio.resize(24_000, 0.0);
+
+        // Need 0.50 s after 21_600 -> target_end = 33_600 -> deficit = 9_600 -> ceil(9600/256) = 38
+        let added = adaptive_trailing_silence_frames(&audio, 0.50, sample_rate, hop);
+        assert_eq!(added, 38);
+
+        // Padding is strictly idempotent: re-measuring padded audio adds 0 frames
+        audio.resize(audio.len() + added * hop, 0.0);
+        assert_eq!(
+            adaptive_trailing_silence_frames(&audio, 0.50, sample_rate, hop),
+            0
+        );
+
+        // Audio that already has >= 0.50 s trailing silence adds 0 frames
+        let mut already_silent = vec![0.1f32; 12_000];
+        already_silent.resize(26_000, 0.0);
+        assert_eq!(
+            adaptive_trailing_silence_frames(&already_silent, 0.50, sample_rate, hop),
+            0
+        );
+
+        // Zero target silence adds 0 frames
+        assert_eq!(
+            adaptive_trailing_silence_frames(&vec![0.2f32; 2400], 0.0, sample_rate, hop),
+            0
+        );
+    }
+
+    #[test]
+    fn mandarin_inter_sentence_eos_pause_shifts_next_sentence_timestamps_cleanly() {
+        let text = "你吃饭了吗？外面下雨了，记得带伞。";
+        let zh = zh_frontend::ZhFrontend::new();
+        let sents = zh.frontend_sentences(text, 60);
+        assert_eq!(sents.len(), 2);
+
+        let sample_rate = 24_000u32;
+        let hop = 256usize;
+        let mut durs1 = vec![4usize; sents[0].symbols.len()];
+        let durs2 = vec![4usize; sents[1].symbols.len()];
+
+        let base_pairs = [
+            (sents[0].symbol_spans.as_slice(), durs1.as_slice()),
+            (sents[1].symbol_spans.as_slice(), durs2.as_slice()),
+        ];
+        let base_segs =
+            zh_frontend::align_sentence_durations(text, &base_pairs, sample_rate, hop).unwrap();
+
+        let added_frames = 38usize;
+        *durs1.last_mut().unwrap() += added_frames;
+        let padded_pairs = [
+            (sents[0].symbol_spans.as_slice(), durs1.as_slice()),
+            (sents[1].symbol_spans.as_slice(), durs2.as_slice()),
+        ];
+        let padded_segs =
+            zh_frontend::align_sentence_durations(text, &padded_pairs, sample_rate, hop).unwrap();
+
+        assert_eq!(base_segs.len(), padded_segs.len());
+        let s1_char_len = "你吃饭了吗？".chars().count();
+        let s2_idx = padded_segs
+            .iter()
+            .position(|s| s.char_start >= s1_char_len)
+            .expect("sentence 2 segments");
+
+        // Sentence 1 timestamps are completely unchanged
+        for i in 0..s2_idx {
+            assert_eq!(padded_segs[i], base_segs[i]);
+        }
+
+        // Sentence 2 timestamps shift forward by exact added_frames duration with zero overlap
+        let base_s2_start_frames: usize = durs1.iter().sum::<usize>() - added_frames;
+        let padded_s2_start_frames: usize = durs1.iter().sum::<usize>();
+        // Sentence 2 starts with `<bos>` (4 frames), so first spoken char is at +4 frames
+        assert_eq!(
+            padded_segs[s2_idx].start_ms,
+            frame_to_ms(padded_s2_start_frames + 4, hop, sample_rate)
+        );
+        assert_eq!(
+            base_segs[s2_idx].start_ms,
+            frame_to_ms(base_s2_start_frames + 4, hop, sample_rate)
+        );
+        assert!(padded_segs[s2_idx].start_ms > base_segs[s2_idx].start_ms + 390);
+
+        let total_frames: usize = durs1.iter().sum::<usize>() + durs2.iter().sum::<usize>();
+        let total_ms = frame_to_ms(total_frames, hop, sample_rate);
+        for (i, seg) in padded_segs.iter().enumerate() {
+            assert!(seg.start_ms <= seg.end_ms);
+            assert!(seg.end_ms <= total_ms);
+            if i > 0 {
+                assert!(padded_segs[i - 1].end_ms <= seg.start_ms);
+                assert!(padded_segs[i - 1].utf16_end <= seg.utf16_start);
+            }
+        }
+    }
+
+    #[test]
     fn real_model_synthesis_produces_valid_24khz_wav() {
         let Ok(model_dir) = std::env::var("CHIBI_TTS_TEST_MODEL_DIR") else {
             return;
@@ -1655,5 +2008,78 @@ mod tests {
             fs::write(dir.join("mandarin_neural_multisection.wav"), &multi_out.wav)
                 .expect("write mandarin_neural_multisection.wav");
         }
+    }
+
+    #[test]
+    fn real_model_mandarin_inter_sentence_pause_e2e() {
+        let Ok(zh_gguf) = std::env::var("CHIBI_TTS_TEST_ZH_GGUF") else {
+            return;
+        };
+        let engine = ChibiEngine::from_mandarin_paths(Path::new(&zh_gguf), None)
+            .expect("Mandarin engine should load");
+        let params = SynthesisParams {
+            voice: None,
+            speed: 1.0,
+            pitch_shift: 0.0,
+            seed: 42,
+        };
+
+        let s1 = "你吃饭了吗？";
+        let s2 = "外面下雨了，记得带伞。";
+        let full = "你吃饭了吗？外面下雨了，记得带伞。";
+
+        let out_s1 = engine
+            .synthesize_mandarin_with_timestamps(s1, params)
+            .expect("s1 synthesis");
+        let out_s2 = engine
+            .synthesize_mandarin_with_timestamps(s2, params)
+            .expect("s2 synthesis");
+        let out_full = engine
+            .synthesize_mandarin_with_timestamps(full, params)
+            .expect("full synthesis");
+
+        assert_valid_pcm16_24khz_wav(&out_full.wav);
+        assert_timing_invariants(full, &out_full);
+
+        let before_concat_ms = out_s1.duration_ms + out_s2.duration_ms;
+        let inserted_ms = out_full.duration_ms.saturating_sub(before_concat_ms);
+        let s1_u16_len = s1.encode_utf16().count() as u32;
+        let s1_last = out_full
+            .timings
+            .iter()
+            .rev()
+            .find(|t| t.utf16_end <= s1_u16_len)
+            .expect("s1 last timing");
+        let s2_first = out_full
+            .timings
+            .iter()
+            .find(|t| t.utf16_start >= s1_u16_len)
+            .expect("s2 first timing");
+
+        eprintln!(
+            "ZH_PAUSE_E2E s1_ms={} s2_ms={} before_concat_ms={} after_full_ms={} inserted_ms={} s1_last_end_ms={} s2_first_start_ms={} gap_ms={}",
+            out_s1.duration_ms,
+            out_s2.duration_ms,
+            before_concat_ms,
+            out_full.duration_ms,
+            inserted_ms,
+            s1_last.end_ms,
+            s2_first.start_ms,
+            s2_first.start_ms.saturating_sub(s1_last.end_ms),
+        );
+
+        assert!(
+            out_full.duration_ms > before_concat_ms,
+            "expected adaptive inter-sentence silence to lengthen multi-sentence audio: full={} before={}",
+            out_full.duration_ms,
+            before_concat_ms
+        );
+        assert!(
+            s2_first.start_ms >= out_s1.duration_ms + inserted_ms,
+            "expected s2_first.start_ms={} >= s1_duration_ms={} + inserted_ms={}",
+            s2_first.start_ms,
+            out_s1.duration_ms,
+            inserted_ms
+        );
     }
 }
