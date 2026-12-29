@@ -584,7 +584,7 @@ impl ChibiEngine {
         }
 
         fo.offset_spans(slice.span.char_start, slice.span.utf16_start);
-        span_whole_words(&mut fo);
+        span_whole_words(&fo.symbols, &mut fo.symbol_spans);
         let Some(input) = self
             .frontend
             .from_layer1(&fo.symbols, &fo.tones, self.tts.config.pitch_values)
@@ -1066,36 +1066,24 @@ impl ChibiEngine {
 
 /// Gives every symbol of a word the word's whole span, so that Mandarin is timed word by word as
 /// Japanese is. The frontend spans each character; its `#1` / `#2` breaks and its punctuation stand
-/// between the words. A particle (one syllable in the neutral tone: 着, 了, 的, 吗) is a word of
-/// its own there, too short to be seen when marked alone; here it belongs to the word before it.
-fn span_whole_words(fo: &mut zh_frontend::FrontendOutput) {
-    const NEUTRAL_TONE: u8 = 5;
-    let spans = &mut fo.symbol_spans;
-    let is_break = |i: usize| fo.symbols[i].starts_with('#');
-    let is_word = |i: usize, span: Option<zh_frontend::TextSpan>| {
-        span.is_some() && !matches!(fo.symbols[i].as_str(), "," | "." | "?" | "!" | "—" | "…")
+/// between the words.
+fn span_whole_words(symbols: &[String], spans: &mut [Option<zh_frontend::TextSpan>]) {
+    let is_word = |i: usize, spans: &[Option<zh_frontend::TextSpan>]| {
+        spans[i].is_some() && !matches!(symbols[i].as_str(), "," | "." | "?" | "!" | "—" | "…")
     };
-    let mut word_start = 0;
     let mut start = 0;
     while start < spans.len() {
         let mut end = start;
-        while end < spans.len() && is_word(end, spans[end]) {
+        while end < spans.len() && is_word(end, spans) {
             end += 1;
         }
-        if end > start {
-            let particle = fo.tones[start..end].iter().all(|&tone| tone == 0 || tone == NEUTRAL_TONE)
-                && spans[start..end].iter().all(|span| *span == spans[start]);
-            if !(particle && start > word_start && is_break(start - 1)) {
-                word_start = start;
-            }
-            let word = spans[word_start..end]
-                .iter()
-                .flatten()
-                .copied()
-                .reduce(zh_frontend::TextSpan::merge);
-            spans[word_start..end].fill(word);
-        } else if !is_break(start) {
-            word_start = start + 1;
+        if let Some(word) = spans[start..end]
+            .iter()
+            .flatten()
+            .copied()
+            .reduce(zh_frontend::TextSpan::merge)
+        {
+            spans[start..end].fill(Some(word));
         }
         start = end + 1;
     }
@@ -1179,35 +1167,28 @@ mod tests {
         assert_eq!(err.code, ErrorCode::IoOrModelLoad);
     }
 
-    fn mandarin_words(text: &str) -> Vec<String> {
-        let mut fo = zh_frontend::ZhFrontend::new().to_zh_l1_with_spans(text);
-        span_whole_words(&mut fo);
-        let mut spans: Vec<_> = fo.symbol_spans.into_iter().flatten().collect();
-        spans.dedup();
-        spans
-            .iter()
-            .map(|s| slice_utf16_exact(text, s.utf16_start as u32, s.utf16_end as u32))
-            .collect()
-    }
-
     #[test]
     fn mandarin_is_spanned_word_by_word() {
-        assert_eq!(
-            mandarin_words("😀释迦牟尼佛在莲池边漫步，2026年很开心！"),
-            ["释迦牟尼", "佛", "在", "莲池", "边", "漫步", "，", "2026", "年", "很", "开心", "！"]
-        );
-    }
+        let text = "😀释迦牟尼佛在莲池边漫步，2026年很开心！";
+        let zh = zh_frontend::ZhFrontend::new();
+        let mut fo = zh.to_zh_l1_with_spans(text);
+        span_whole_words(&fo.symbols, &mut fo.symbol_spans);
 
-    #[test]
-    fn a_mandarin_particle_belongs_to_the_word_before_it() {
+        let mut words: Vec<String> = Vec::new();
+        let mut last = None;
+        for span in fo.symbol_spans.iter().flatten() {
+            if last != Some(*span) {
+                words.push(slice_utf16_exact(
+                    text,
+                    span.utf16_start as u32,
+                    span.utf16_end as u32,
+                ));
+            }
+            last = Some(*span);
+        }
         assert_eq!(
-            mandarin_words("一边爬着山路，一边这样想道。"),
-            ["一边", "爬着", "山路", "，", "一边", "这样", "想道", "。"]
-        );
-        // 得 is a verb here (děi); 的 opens the second sentence.
-        assert_eq!(
-            mandarin_words("我得走了。的字很常见，是孩子们啊！"),
-            ["我", "得", "走了", "。", "的", "字", "很", "常见", "，", "是", "孩子们啊", "！"]
+            words,
+            ["释迦牟尼", "佛", "在", "莲池", "边", "漫步", "，", "2026", "年", "很", "开心", "！"]
         );
     }
 
