@@ -584,6 +584,7 @@ impl ChibiEngine {
         }
 
         fo.offset_spans(slice.span.char_start, slice.span.utf16_start);
+        span_whole_words(&fo.symbols, &mut fo.symbol_spans);
         let Some(input) = self
             .frontend
             .from_layer1(&fo.symbols, &fo.tones, self.tts.config.pitch_values)
@@ -1063,6 +1064,31 @@ impl ChibiEngine {
     }
 }
 
+/// Gives every symbol of a word the word's whole span, so that Mandarin is timed word by word as
+/// Japanese is. The frontend spans each character; its `#1` / `#2` breaks and its punctuation stand
+/// between the words.
+fn span_whole_words(symbols: &[String], spans: &mut [Option<zh_frontend::TextSpan>]) {
+    let is_word = |i: usize, spans: &[Option<zh_frontend::TextSpan>]| {
+        spans[i].is_some() && !matches!(symbols[i].as_str(), "," | "." | "?" | "!" | "—" | "…")
+    };
+    let mut start = 0;
+    while start < spans.len() {
+        let mut end = start;
+        while end < spans.len() && is_word(end, spans) {
+            end += 1;
+        }
+        if let Some(word) = spans[start..end]
+            .iter()
+            .flatten()
+            .copied()
+            .reduce(zh_frontend::TextSpan::merge)
+        {
+            spans[start..end].fill(Some(word));
+        }
+        start = end + 1;
+    }
+}
+
 fn split_sentence_slice_in_half(
     slice: &zh_frontend::splitter::SentenceSlice,
 ) -> Option<(
@@ -1139,6 +1165,31 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.code, ErrorCode::IoOrModelLoad);
+    }
+
+    #[test]
+    fn mandarin_is_spanned_word_by_word() {
+        let text = "😀释迦牟尼佛在莲池边漫步，2026年很开心！";
+        let zh = zh_frontend::ZhFrontend::new();
+        let mut fo = zh.to_zh_l1_with_spans(text);
+        span_whole_words(&fo.symbols, &mut fo.symbol_spans);
+
+        let mut words: Vec<String> = Vec::new();
+        let mut last = None;
+        for span in fo.symbol_spans.iter().flatten() {
+            if last != Some(*span) {
+                words.push(slice_utf16_exact(
+                    text,
+                    span.utf16_start as u32,
+                    span.utf16_end as u32,
+                ));
+            }
+            last = Some(*span);
+        }
+        assert_eq!(
+            words,
+            ["释迦牟尼", "佛", "在", "莲池", "边", "漫步", "，", "2026", "年", "很", "开心", "！"]
+        );
     }
 
     #[test]
