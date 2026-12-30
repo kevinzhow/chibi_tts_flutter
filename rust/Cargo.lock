@@ -252,7 +252,7 @@ dependencies = [
 [[package]]
 name = "zh_frontend"
 version = "0.1.0"
-source = "git+https://github.com/kevinzhow/mili-tts.git?rev=47eaba88e03cb5baf7efdff880e824c470b2c836#47eaba88e03cb5baf7efdff880e824c470b2c836"
+source = "git+https://github.com/kevinzhow/mili-tts.git?rev=bda66e16983d871b4c7719f634ad3a4f7cfffc18#bda66e16983d871b4c7719f634ad3a4f7cfffc18"
 dependencies = [
  "chibi-core",
  "jieba-rs",
