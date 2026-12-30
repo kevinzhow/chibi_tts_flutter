@@ -17,7 +17,7 @@ const PHASE_STEPS: i64 = 1 << 24;
 /// the windowed sources, the cepstra, and the filtered spectra transformed back, which are both real. So a pair takes
 /// three transforms where a frame took three.
 pub fn filter(source: &[f32], fft: &Fft, hop: usize, frames: usize, mut cepstrum: impl FnMut(usize, &mut [f32]),
-              phase: Option<&dyn Fn(usize, usize) -> f32>) -> Vec<f32> {
+              phase: Option<&dyn Fn(usize, usize) -> f32>, ola_gain: Option<&[f32]>) -> Vec<f32> {
     let size = fft.size;
     let half = size / 2;
     let (mut re, mut im, mut cr, mut ci) = (vec![0f32; size], vec![0f32; size], vec![0f32; size], vec![0f32; size]);
@@ -49,7 +49,10 @@ pub fn filter(source: &[f32], fft: &Fft, hop: usize, frames: usize, mut cepstrum
             for j in 0..2 {
                 let (gain, angle) = cepstra[j];
                 let angle = angle + phase.filter(|_| j == 0 || pair).map_or(0.0, |p| p(f + j, k));
-                let gain = exp(gain.clamp(-14.0, 6.0));
+                let gain = match ola_gain {
+                    Some(ola) => exp(gain.clamp(-14.0, 6.0)) * ola[k],
+                    None => exp(gain.clamp(-14.0, 6.0)),
+                };
                 let (s, c) = sin_cos(angle);
                 let (c, s) = (gain * c, gain * s);
                 let (a, b) = spectra[j];
@@ -188,6 +191,76 @@ pub fn phase_field(white: &[f32], bins: usize, smooth: usize, depth: f32, start:
     out
 }
 
+/// Evaluates a validated piecewise-linear frequency profile (`hz.len() >= 2`, strictly increasing)
+/// at each STFT bin `k * sample_rate / fft_size`, clamping to endpoint values outside `[hz[0], hz[last]]`.
+pub fn eval_piecewise_linear(hz: &[f32], vals: &[f32], bins: usize, sample_rate: f32, fft_size: usize) -> Vec<f32> {
+    let df = f64::from(sample_rate) / fft_size as f64;
+    let last = hz.len() - 1;
+    (0..bins)
+        .map(|k| {
+            let f = k as f64 * df;
+            if f <= f64::from(hz[0]) {
+                return vals[0];
+            }
+            if f >= f64::from(hz[last]) {
+                return vals[last];
+            }
+            let idx = hz.partition_point(|&x| f64::from(x) < f);
+            let i = idx.saturating_sub(1).min(last - 1);
+            let (x0, x1) = (f64::from(hz[i]), f64::from(hz[i + 1]));
+            let (y0, y1) = (f64::from(vals[i]), f64::from(vals[i + 1]));
+            let t = (f - x0) / (x1 - x0);
+            (y0 + (y1 - y0) * t) as f32
+        })
+        .collect()
+}
+
+/// Evaluates a validated piecewise raised-cosine gain profile in dB at each STFT bin and converts
+/// to linear amplitude `10^(db / 20)`, clamping to endpoint values outside `[hz[0], hz[last]]`.
+pub fn eval_raised_cosine_db_to_lin(hz: &[f32], db: &[f32], bins: usize, sample_rate: f32, fft_size: usize) -> Vec<f32> {
+    let df = f64::from(sample_rate) / fft_size as f64;
+    let last = hz.len() - 1;
+    (0..bins)
+        .map(|k| {
+            let f = k as f64 * df;
+            let gain_db = if f <= f64::from(hz[0]) {
+                f64::from(db[0])
+            } else if f >= f64::from(hz[last]) {
+                f64::from(db[last])
+            } else {
+                let idx = hz.partition_point(|&x| f64::from(x) < f);
+                let i = idx.saturating_sub(1).min(last - 1);
+                let (x0, x1) = (f64::from(hz[i]), f64::from(hz[i + 1]));
+                let (y0, y1) = (f64::from(db[i]), f64::from(db[i + 1]));
+                let t = (f - x0) / (x1 - x0);
+                y0 + (y1 - y0) * 0.5 * (1.0 - (PI * t).cos())
+            };
+            10.0f32.powf((gain_db as f32) / 20.0)
+        })
+        .collect()
+}
+
+/// Like `phase_field`, but multiplies each STFT bin `k` by a precomputed per-bin depth `curve[k]` (radians).
+pub fn phase_field_with_curve(white: &[f32], bins: usize, smooth: usize, curve: &[f32]) -> Vec<f32> {
+    let width = 2 * smooth + 1;
+    let kernel: Vec<f64> = (1..=width).map(|n| 0.5 - 0.5 * (2.0 * PI * n as f64 / (width + 2) as f64).cos()).collect();
+    let norm = kernel.iter().map(|k| k * k).sum::<f64>().sqrt();
+    let kernel: Vec<f32> = kernel.iter().map(|k| (k / norm) as f32).collect();
+    let steps = white.len() / bins - (width - 1);
+    let mut out = vec![0f32; steps * bins];
+    for s in 0..steps {
+        for (j, weight) in kernel.iter().enumerate() {
+            for k in 0..bins {
+                out[s * bins + k] += weight * white[(s + j) * bins + k];
+            }
+        }
+        for k in 0..bins {
+            out[s * bins + k] *= curve[k];
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +276,86 @@ mod tests {
         assert!(mean.abs() < 0.005 && (variance - 1.0).abs() < 0.01, "mean {mean}, variance {variance}");
         // P(|z| > 3) of a standard normal is 0.0027.
         assert!((tails - 0.0027).abs() < 0.0005, "{tails} beyond 3");
+    }
+
+    #[test]
+    fn shaped_pn_and_ola_curves_match_reference_bins() {
+        let sr = 24_000.0f32;
+        let fft = 512usize;
+        let bins = fft / 2 + 1;
+        let pn_hz = [0.0f32, 500.0, 1000.0, 2500.0, 5000.0, 6500.0, 12000.0];
+        let pn_val = [0.0f32, 0.0, 1.5, 1.5, 1.1, 0.35, 0.35];
+        let pn = eval_piecewise_linear(&pn_hz, &pn_val, bins, sr, fft);
+
+        let ola_hz = [700.0f32, 1100.0, 5000.0, 6500.0];
+        let ola_db = [0.0f32, 2.2, 2.2, 0.0];
+        let ola = eval_raised_cosine_db_to_lin(&ola_hz, &ola_db, bins, sr, fft);
+
+        assert_eq!(pn.len(), bins);
+        assert_eq!(ola.len(), bins);
+        for k in 0..bins {
+            let f = k as f64 * (f64::from(sr) / fft as f64);
+            let want_pn = if f <= 500.0 {
+                0.0
+            } else if f <= 1000.0 {
+                1.5 * (f - 500.0) / 500.0
+            } else if f <= 2500.0 {
+                1.5
+            } else if f <= 5000.0 {
+                1.5 + (1.1 - 1.5) * (f - 2500.0) / 2500.0
+            } else if f <= 6500.0 {
+                1.1 + (0.35 - 1.1) * (f - 5000.0) / 1500.0
+            } else {
+                0.35
+            } as f32;
+            assert!((pn[k] - want_pn).abs() <= 1e-6, "pn bin {k} ({f} Hz): got {}, want {want_pn}", pn[k]);
+
+            let want_db = if f <= 700.0 {
+                0.0
+            } else if f < 1100.0 {
+                let t = (f - 700.0) / 400.0;
+                2.2 * 0.5 * (1.0 - (PI * t).cos())
+            } else if f <= 5000.0 {
+                2.2
+            } else if f < 6500.0 {
+                let t = (f - 5000.0) / 1500.0;
+                2.2 * 0.5 * (1.0 + (PI * t).cos())
+            } else {
+                0.0
+            } as f32;
+            let want_lin = 10.0f32.powf(want_db / 20.0);
+            assert!((ola[k] - want_lin).abs() <= 1e-6, "ola bin {k} ({f} Hz): got {}, want {want_lin}", ola[k]);
+        }
+    }
+
+    #[test]
+    fn phase_field_with_curve_matches_legacy_linear_ramp() {
+        let bins = 257usize;
+        let smooth = 2usize;
+        let steps = 8usize;
+        let white = gaussian((steps + 2 * smooth) * bins, 123);
+        let legacy = phase_field(&white, bins, smooth, 0.6, 500.0, 2000.0, 24_000.0, 512);
+        let curve = eval_piecewise_linear(&[500.0, 2000.0], &[0.0, 0.6], bins, 24_000.0, 512);
+        let shaped = phase_field_with_curve(&white, bins, smooth, &curve);
+        assert_eq!(legacy.len(), shaped.len());
+        let max_diff = legacy.iter().zip(&shaped).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-6, "max_diff={max_diff}");
+    }
+
+    #[test]
+    fn filter_ola_gain_none_equals_unity_and_scales_linearly() {
+        let fft = Fft::new(64);
+        let hop = 16usize;
+        let frames = 12usize;
+        let source = gaussian(frames * hop, 42);
+        let legacy = filter(&source, &fft, hop, frames, |_f, cep| { cep[0] = 0.0; }, None, None);
+        let unity = vec![1.0f32; fft.size / 2 + 1];
+        let with_unity = filter(&source, &fft, hop, frames, |_f, cep| { cep[0] = 0.0; }, None, Some(&unity));
+        assert_eq!(legacy, with_unity);
+
+        let double = vec![2.0f32; fft.size / 2 + 1];
+        let with_double = filter(&source, &fft, hop, frames, |_f, cep| { cep[0] = 0.0; }, None, Some(&double));
+        let max_err = legacy.iter().zip(&with_double).map(|(a, b)| (2.0 * a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "max_err={max_err}");
     }
 }

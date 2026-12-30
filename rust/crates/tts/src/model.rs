@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::layout;
 use crate::ops::{convolve, depthwise, kernels, softmax, transposed};
 use crate::fft::Fft;
-use crate::signal::{edge_gain, filter, gaussian, phase_field, pulse_train};
+use crate::signal::{edge_gain, filter, gaussian, phase_field, phase_field_with_curve, pulse_train};
 
 /// Taps of the duration predictor's convolutions.
 const TAPS: usize = 3;
@@ -391,20 +391,33 @@ impl<'a> Model<'a> {
         let (hw, h_steps, split) = (self.harmonic.outputs, c.hop / c.synth_hop, c.cep_causal + c.cep_anti);
         let lifter = |i: usize| if i == 0 { 2.0 } else { 1.0 / (1.0 + i as f32 / 4.0) };
         let harmonic_frames = h_steps * frames + 3;
-        let field = match c.phase_noise.get(o.voice).copied().filter(|depth| *depth > 0.0) {
-            Some(depth) => {
-                let bins = c.synth_fft / 2 + 1;
+        let bins = c.synth_fft / 2 + 1;
+        let field = if let Some(ref curve) = c.phase_noise_curve {
+            if curve.iter().any(|&v| v > 0.0) {
                 let rows = harmonic_frames + 2 * c.phase_smooth;
                 let generated;
                 let white = match phase_white {
                     Some(white) => white.get(..rows * bins).ok_or("the phase noise given is shorter than the utterance needs")?,
                     None => { generated = gaussian(rows * bins, o.seed.wrapping_add(104_729)); &generated[..] }
                 };
-                Some(phase_field(white, bins, c.phase_smooth, depth, c.phase_start, c.phase_full, c.sample_rate, c.synth_fft))
+                Some(phase_field_with_curve(white, bins, c.phase_smooth, curve))
+            } else {
+                None
             }
-            None => None,
+        } else {
+            match c.phase_noise.get(o.voice).copied().filter(|depth| *depth > 0.0) {
+                Some(depth) => {
+                    let rows = harmonic_frames + 2 * c.phase_smooth;
+                    let generated;
+                    let white = match phase_white {
+                        Some(white) => white.get(..rows * bins).ok_or("the phase noise given is shorter than the utterance needs")?,
+                        None => { generated = gaussian(rows * bins, o.seed.wrapping_add(104_729)); &generated[..] }
+                    };
+                    Some(phase_field(white, bins, c.phase_smooth, depth, c.phase_start, c.phase_full, c.sample_rate, c.synth_fft))
+                }
+                None => None,
+            }
         };
-        let bins = c.synth_fft / 2 + 1;
         let rotate = field.as_ref().map(|f| move |frame: usize, k: usize| f[frame * bins + k]);
         let pulses = pulse_train(f0, c.sample_rate, c.hop, c.harmonic_limit);
         let voiced = filter(&pulses, &self.synth_fft, c.synth_hop, harmonic_frames, |f, cepstrum| {
@@ -418,7 +431,7 @@ impl<'a> Model<'a> {
                 cepstrum[c.synth_fft - 1 - i] = 0.5 * (h[here * hw + at] + h[next * hw + at]) * lifter(i + 1);
             }
             cepstrum[0] += h[here * hw + split + sub % h_steps];
-        }, rotate.as_ref().map(|r| r as &dyn Fn(usize, usize) -> f32));
+        }, rotate.as_ref().map(|r| r as &dyn Fn(usize, usize) -> f32), c.ola_gain_lin.as_deref());
         let g = self.noise.apply(acoustic, frames);
         let (gw, g_steps) = (self.noise.outputs, c.hop / c.noise_hop);
         let generated;
@@ -433,7 +446,7 @@ impl<'a> Model<'a> {
                 cepstrum[i] = g[here * gw + i] * lifter(i);
             }
             cepstrum[0] += g[here * gw + c.noise_cep + sub % g_steps];
-        }, None);
+        }, None, None);
         Ok(voiced.iter().zip(&unvoiced).map(|(a, b)| a + b).collect())
     }
 }
