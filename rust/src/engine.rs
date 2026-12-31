@@ -4,7 +4,8 @@ use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr::NonNull;
 
-use chibi_tts::model::{Model as TtsModel, Options as TtsOptions};
+use chibi_tts::film::{FilmAdapter, FilmMeta};
+use chibi_tts::model::{Model as TtsModel, Options as TtsOptions, Output as TtsOutput, Stages as TtsStages};
 use chibi_yomi::model::Model as YomiModel;
 use chibi_yomi::words::Words;
 use serde::{Deserialize, Serialize};
@@ -269,9 +270,42 @@ struct TrackedUtterance {
     utt_utf16_span: Option<(u32, u32)>,
 }
 
+struct LoadedFilm {
+    adapter: ManuallyDrop<FilmAdapter<'static>>,
+    bytes: ManuallyDrop<AlignedBytes>,
+}
+
+impl LoadedFilm {
+    fn new(bytes: AlignedBytes, trunk: &chibi_tts::config::Config) -> Result<Self, EngineError> {
+        let slice = unsafe { bytes.as_static_slice() };
+        let gguf = chibi_core::gguf::read(slice)
+            .map_err(|e| EngineError::io(format!("invalid FiLM GGUF: {e}")))?;
+        let adapter = FilmAdapter::new(&gguf, trunk)
+            .map_err(|e| EngineError::io(format!("failed to load FiLM adapter: {e}")))?;
+        Ok(Self {
+            adapter: ManuallyDrop::new(adapter),
+            bytes: ManuallyDrop::new(bytes),
+        })
+    }
+
+    fn adapter(&self) -> &FilmAdapter<'static> {
+        &self.adapter
+    }
+}
+
+impl Drop for LoadedFilm {
+    fn drop(&mut self) {
+        unsafe {
+            ManuallyDrop::drop(&mut self.adapter);
+            ManuallyDrop::drop(&mut self.bytes);
+        }
+    }
+}
+
 pub struct ChibiEngine {
     tts: ManuallyDrop<TtsModel<'static>>,
     yomi: ManuallyDrop<Option<YomiModel<'static>>>,
+    film: Option<LoadedFilm>,
     words: Words,
     frontend: Frontend,
     zh_frontend: Option<zh_frontend::ZhFrontend>,
@@ -282,6 +316,7 @@ pub struct ChibiEngine {
 
 impl Drop for ChibiEngine {
     fn drop(&mut self) {
+        self.film = None;
         unsafe {
             ManuallyDrop::drop(&mut self.tts);
             ManuallyDrop::drop(&mut self.yomi);
@@ -358,6 +393,7 @@ impl ChibiEngine {
         Ok(Self {
             tts: ManuallyDrop::new(tts),
             yomi: ManuallyDrop::new(yomi),
+            film: None,
             words,
             frontend,
             zh_frontend: None,
@@ -365,6 +401,17 @@ impl ChibiEngine {
             tts_bytes: ManuallyDrop::new(tts_bytes),
             yomi_bytes: ManuallyDrop::new(yomi_bytes),
         })
+    }
+
+    pub fn from_paths_with_film(
+        tts_gguf_path: &Path,
+        film_gguf_path: &Path,
+        yomi_gguf_path: Option<&Path>,
+        words_tsv_path: Option<&Path>,
+    ) -> Result<Self, EngineError> {
+        let mut engine = Self::from_paths_optional(tts_gguf_path, yomi_gguf_path, words_tsv_path)?;
+        engine.load_film_adapter(film_gguf_path)?;
+        Ok(engine)
     }
 
     pub fn from_mandarin_paths(
@@ -409,6 +456,7 @@ impl ChibiEngine {
         Ok(Self {
             tts: ManuallyDrop::new(tts),
             yomi: ManuallyDrop::new(None),
+            film: None,
             words: Words::default(),
             frontend,
             zh_frontend: Some(zh_frontend::ZhFrontend::new()),
@@ -416,6 +464,53 @@ impl ChibiEngine {
             tts_bytes: ManuallyDrop::new(tts_bytes),
             yomi_bytes: ManuallyDrop::new(None),
         })
+    }
+
+    pub fn from_mandarin_paths_with_film(
+        tts_gguf_path: &Path,
+        film_gguf_path: &Path,
+        mili_yomi_zh_gguf_path: Option<&Path>,
+    ) -> Result<Self, EngineError> {
+        let mut engine = Self::from_mandarin_paths(tts_gguf_path, mili_yomi_zh_gguf_path)?;
+        engine.load_film_adapter(film_gguf_path)?;
+        Ok(engine)
+    }
+
+    /// Hot-swap a `.film.gguf` v1 voice adapter onto the frozen trunk from disk without reloading the trunk.
+    /// On failure, any previously active adapter remains loaded.
+    pub fn load_film_adapter(&mut self, film_gguf_path: &Path) -> Result<&FilmMeta, EngineError> {
+        let bytes = AlignedBytes::from_file(film_gguf_path)?;
+        let loaded = LoadedFilm::new(bytes, &self.tts.config).map_err(|e| {
+            EngineError::io(format!("{}: {}", film_gguf_path.display(), e.message))
+        })?;
+        self.film = Some(loaded);
+        Ok(&self.film.as_ref().unwrap().adapter().meta)
+    }
+
+    /// Hot-swap a `.film.gguf` v1 voice adapter onto the frozen trunk from an in-memory byte slice.
+    /// On failure, any previously active adapter remains loaded.
+    pub fn load_film_adapter_bytes(&mut self, bytes: &[u8]) -> Result<&FilmMeta, EngineError> {
+        let aligned = AlignedBytes::from_slice(bytes)?;
+        let loaded = LoadedFilm::new(aligned, &self.tts.config)?;
+        self.film = Some(loaded);
+        Ok(&self.film.as_ref().unwrap().adapter().meta)
+    }
+
+    /// Remove the currently active FiLM voice adapter, reverting synthesis to the bare trunk.
+    pub fn clear_film_adapter(&mut self) {
+        self.film = None;
+    }
+
+    pub fn film_meta(&self) -> Option<&FilmMeta> {
+        self.film.as_ref().map(|f| &f.adapter().meta)
+    }
+
+    pub fn active_voice_name(&self) -> Option<&str> {
+        self.film.as_ref().map(|f| f.adapter().meta.voice_name.as_str())
+    }
+
+    fn film_adapter(&self) -> Option<&FilmAdapter<'static>> {
+        self.film.as_ref().map(LoadedFilm::adapter)
     }
 
     pub fn has_mili_yomi_zh(&self) -> bool {
@@ -506,7 +601,15 @@ impl ChibiEngine {
         for (input, symbol_spans) in utterances {
             let out = self
                 .tts
-                .synthesize::<String>(&input.ids, &input.stress, &options, None, None, Ok)
+                .synthesize_with_film::<String>(
+                    &input.ids,
+                    &input.stress,
+                    &options,
+                    self.film_adapter(),
+                    None,
+                    None,
+                    Ok,
+                )
                 .map_err(EngineError::synthesis)?;
             if out.audio.iter().any(|s| !s.is_finite()) {
                 return Err(EngineError::synthesis(
@@ -617,7 +720,15 @@ impl ChibiEngine {
         for utt in &utterances {
             let out = self
                 .tts
-                .synthesize::<String>(&utt.ids, &utt.stress, &options, None, None, Ok)
+                .synthesize_with_film::<String>(
+                    &utt.ids,
+                    &utt.stress,
+                    &options,
+                    self.film_adapter(),
+                    None,
+                    None,
+                    Ok,
+                )
                 .map_err(EngineError::synthesis)?;
             audio.extend_from_slice(&out.audio);
         }
@@ -656,7 +767,15 @@ impl ChibiEngine {
         for utt in &utterances {
             let out = self
                 .tts
-                .synthesize::<String>(&utt.input.ids, &utt.input.stress, &options, None, None, Ok)
+                .synthesize_with_film::<String>(
+                    &utt.input.ids,
+                    &utt.input.stress,
+                    &options,
+                    self.film_adapter(),
+                    None,
+                    None,
+                    Ok,
+                )
                 .map_err(EngineError::synthesis)?;
             audio.extend_from_slice(&out.audio);
 
@@ -824,7 +943,15 @@ impl ChibiEngine {
 
         let mut out = self
             .tts
-            .synthesize::<String>(&input.ids, &input.stress, &options, None, None, Ok)
+            .synthesize_with_film::<String>(
+                &input.ids,
+                &input.stress,
+                &options,
+                self.film_adapter(),
+                None,
+                None,
+                Ok,
+            )
             .map_err(EngineError::synthesis)?;
 
         let mut cum_frames = Vec::with_capacity(out.durations.len() + 1);
@@ -866,6 +993,45 @@ impl ChibiEngine {
         })
     }
 
+    /// Run layer-1 synthesis and return raw float32 `Output` alongside intermediate `Stages`
+    /// (`hidden`, `predicted`, `prosody`, `acoustic`), honoring any loaded FiLM adapter.
+    pub fn synthesize_layer1_stages(
+        &self,
+        symbols: &[String],
+        pitch: &[u8],
+        params: SynthesisParams<'_>,
+        fixed_durations: Option<&[usize]>,
+        noise: Option<&[f32]>,
+        phase_white: Option<&[f32]>,
+    ) -> Result<(TtsOutput, TtsStages), EngineError> {
+        let options = self.resolve_options(params)?;
+        let input = self
+            .frontend
+            .from_layer1(symbols, pitch, self.tts.config.pitch_values)
+            .map_err(EngineError::invalid_arg)?
+            .ok_or_else(|| EngineError::synthesis("layer 1 has nothing to pronounce"))?;
+
+        if input.ids.len() > self.tts.config.max_tokens {
+            return Err(EngineError::invalid_arg(format!(
+                "layer 1 has {} tokens, exceeding max_tokens {}",
+                input.ids.len(),
+                self.tts.config.max_tokens
+            )));
+        }
+
+        self.tts
+            .stages_with_film(
+                &input.ids,
+                &input.stress,
+                &options,
+                self.film_adapter(),
+                noise,
+                phase_white,
+                fixed_durations,
+            )
+            .map_err(EngineError::synthesis)
+    }
+
     fn resolve_options(&self, params: SynthesisParams<'_>) -> Result<TtsOptions, EngineError> {
         if !(0.25..=4.0).contains(&params.speed) || !params.speed.is_finite() {
             return Err(EngineError::invalid_arg(format!(
@@ -877,20 +1043,33 @@ impl ChibiEngine {
             return Err(EngineError::invalid_arg("pitch_shift must be finite"));
         }
 
-        let voice = match params.voice.map(str::trim).filter(|v| !v.is_empty()) {
-            None => 0,
-            Some(name) => self
-                .tts
-                .config
-                .voices
-                .iter()
-                .position(|v| v == name)
-                .ok_or_else(|| {
-                    EngineError::invalid_arg(format!(
-                        "no voice '{name}'; available voices: {}",
-                        self.voices_csv()
-                    ))
-                })?,
+        let voice = if let Some(ref loaded) = self.film {
+            let film_voice = loaded.adapter().meta.voice_name.as_str();
+            match params.voice.map(str::trim).filter(|v| !v.is_empty()) {
+                None => 0,
+                Some(name) if name == film_voice => 0,
+                Some(name) => {
+                    return Err(EngineError::invalid_arg(format!(
+                        "voice '{name}' does not match active FiLM adapter voice '{film_voice}'"
+                    )));
+                }
+            }
+        } else {
+            match params.voice.map(str::trim).filter(|v| !v.is_empty()) {
+                None => 0,
+                Some(name) => self
+                    .tts
+                    .config
+                    .voices
+                    .iter()
+                    .position(|v| v == name)
+                    .ok_or_else(|| {
+                        EngineError::invalid_arg(format!(
+                            "no voice '{name}'; available voices: {}",
+                            self.voices_csv()
+                        ))
+                    })?,
+            }
         };
 
         Ok(TtsOptions {
@@ -1705,6 +1884,404 @@ mod tests {
                 .expect("write mandarin_neural_polyphone.wav");
             fs::write(dir.join("mandarin_neural_multisection.wav"), &multi_out.wav)
                 .expect("write mandarin_neural_multisection.wav");
+        }
+    }
+
+    mod film_hotswap_tests {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use chibi_core::gguf::Value;
+        use chibi_tts::film::BaseVoice;
+
+        use super::*;
+
+        static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+        struct TempFile(PathBuf);
+
+        impl TempFile {
+            fn write(prefix: &str, bytes: &[u8]) -> Self {
+                let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "chibi_film_test_{}_{}_{}.gguf",
+                    prefix,
+                    std::process::id(),
+                    id
+                ));
+                fs::write(&path, bytes).expect("write temp gguf");
+                Self(path)
+            }
+        }
+
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        struct MiniGguf {
+            kv: Vec<(String, Value)>,
+            tensors: Vec<(String, Vec<usize>, u32, Vec<u8>)>,
+        }
+
+        impl MiniGguf {
+            fn new() -> Self {
+                Self {
+                    kv: vec![("general.alignment".to_owned(), Value::U32(32))],
+                    tensors: Vec::new(),
+                }
+            }
+
+            fn kv(&mut self, k: impl Into<String>, v: Value) {
+                self.kv.push((k.into(), v));
+            }
+
+            fn tensor_f32(&mut self, name: impl Into<String>, shape: &[usize], data: &[f32]) {
+                let mut raw = Vec::with_capacity(data.len() * 4);
+                for &v in data {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                self.tensors.push((name.into(), shape.to_vec(), 0, raw));
+            }
+
+            fn build(&self) -> Vec<u8> {
+                let write_str = |out: &mut Vec<u8>, s: &str| {
+                    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                    out.extend_from_slice(s.as_bytes());
+                };
+                let kind_of = |v: &Value| -> u32 {
+                    match v {
+                        Value::U32(_) => 4,
+                        Value::I32(_) => 5,
+                        Value::F32(_) => 6,
+                        Value::Str(_) => 8,
+                        Value::Array(_) => 9,
+                        _ => unreachable!(),
+                    }
+                };
+                fn write_body(out: &mut Vec<u8>, v: &Value) {
+                    match v {
+                        Value::U32(x) => out.extend_from_slice(&x.to_le_bytes()),
+                        Value::I32(x) => out.extend_from_slice(&x.to_le_bytes()),
+                        Value::F32(x) => out.extend_from_slice(&x.to_le_bytes()),
+                        Value::Str(s) => {
+                            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                            out.extend_from_slice(s.as_bytes());
+                        }
+                        Value::Array(items) => {
+                            let inner = match items.first() {
+                                Some(Value::F32(_)) => 6u32,
+                                Some(Value::Str(_)) => 8u32,
+                                _ => 4u32,
+                            };
+                            out.extend_from_slice(&inner.to_le_bytes());
+                            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                            for item in items {
+                                write_body(out, item);
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+
+                let mut out = Vec::new();
+                out.extend_from_slice(&0x4655_4747u32.to_le_bytes());
+                out.extend_from_slice(&3u32.to_le_bytes());
+                out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+                out.extend_from_slice(&(self.kv.len() as u64).to_le_bytes());
+                for (k, v) in &self.kv {
+                    write_str(&mut out, k);
+                    out.extend_from_slice(&kind_of(v).to_le_bytes());
+                    write_body(&mut out, v);
+                }
+                let mut off = 0usize;
+                let mut offs = Vec::with_capacity(self.tensors.len());
+                for (_, _, _, raw) in &self.tensors {
+                    off = off.next_multiple_of(32);
+                    offs.push(off);
+                    off += raw.len();
+                }
+                for ((name, shape, kind, _), &o) in self.tensors.iter().zip(&offs) {
+                    write_str(&mut out, name);
+                    out.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+                    for &d in shape.iter().rev() {
+                        out.extend_from_slice(&(d as u64).to_le_bytes());
+                    }
+                    out.extend_from_slice(&kind.to_le_bytes());
+                    out.extend_from_slice(&(o as u64).to_le_bytes());
+                }
+                let start = out.len().next_multiple_of(32);
+                out.resize(start, 0);
+                for ((_, _, _, raw), &o) in self.tensors.iter().zip(&offs) {
+                    out.resize(start + o, 0);
+                    out.extend_from_slice(raw);
+                }
+                out
+            }
+        }
+
+        fn det(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..len)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (((s >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0) * scale
+                })
+                .collect()
+        }
+
+        fn tiny_trunk_bytes() -> Vec<u8> {
+            let (c, heads, ff, kernel, pred) = (16usize, 2usize, 32usize, 3usize, 16usize);
+            let (hop, synth_fft, synth_hop, noise_fft, noise_hop) = (64usize, 64usize, 32usize, 32usize, 16usize);
+            let (cep_causal, cep_anti, noise_cep) = (8usize, 4usize, 8usize);
+            let h_out = cep_causal + cep_anti + hop / synth_hop;
+            let n_out = noise_cep + hop / noise_hop;
+            let symbols: Vec<&str> = [
+                "<pad>", "<bos>", "<eos>", "<sp>", "<unk>", "#1", "#2", ",", ".", "?", "!", "—", "…",
+                "a", "o", "e", "i", "u", "ü", "ai", "ei", "ao", "ou", "ia", "ie", "iao", "iu",
+                "ua", "uo", "uai", "ui", "üe", "an", "en", "ang", "eng", "ong", "ian", "in",
+                "iang", "ing", "iong", "uan", "un", "uang", "ueng", "üan", "ün", "er", "ir", "iz",
+                "n", "h",
+            ]
+            .to_vec();
+            let mut g = MiniGguf::new();
+            g.kv("general.architecture", Value::Str("chibi-tts".to_owned()));
+            g.kv("chibi.layout", Value::U32(2));
+            g.kv("chibi.checkpoint.sha256", Value::Str("trunksha01".to_owned()));
+            for (k, v) in [
+                ("channels", Value::U32(c as u32)),
+                ("heads", Value::U32(heads as u32)),
+                ("feedforward", Value::U32(ff as u32)),
+                ("kernel", Value::U32(kernel as u32)),
+                ("encoder_layers", Value::U32(1)),
+                ("prosody_layers", Value::U32(1)),
+                ("acoustic_layers", Value::U32(1)),
+                ("predictor_channels", Value::U32(pred as u32)),
+                ("hop", Value::U32(hop as u32)),
+                ("sample_rate", Value::U32(24_000)),
+                ("synth_fft", Value::U32(synth_fft as u32)),
+                ("synth_hop", Value::U32(synth_hop as u32)),
+                ("noise_fft", Value::U32(noise_fft as u32)),
+                ("noise_hop", Value::U32(noise_hop as u32)),
+                ("cep_causal", Value::U32(cep_causal as u32)),
+                ("cep_anti", Value::U32(cep_anti as u32)),
+                ("noise_cep", Value::U32(noise_cep as u32)),
+                ("harmonic_limit", Value::F32(0.47)),
+                ("f0_min", Value::F32(50.0)),
+                ("f0_max", Value::F32(1100.0)),
+                ("pitch_reference_hz", Value::F32(200.0)),
+                ("max_tokens", Value::U32(64)),
+                ("max_frames", Value::U32(512)),
+                ("input.layout", Value::Str("zh-l1-1".to_owned())),
+                ("input.devoice", Value::Str("none".to_owned())),
+                ("input.symbols", Value::Array(symbols.iter().map(|s| Value::Str((*s).to_owned())).collect())),
+                ("input.pitch_values", Value::U32(6)),
+                ("voices", Value::Array(vec![Value::Str("suqing".to_owned()), Value::Str("luchuan".to_owned())])),
+                ("phase_noise", Value::Array(vec![Value::F32(0.6), Value::F32(0.6)])),
+                ("phase_noise_smooth", Value::U32(2)),
+                ("phase_noise_start", Value::F32(500.0)),
+                ("phase_noise_full", Value::F32(2000.0)),
+            ] {
+                g.kv(format!("chibi-tts.{k}"), v);
+            }
+            let mut seed = 10u64;
+            let mut next = |len: usize, scale: f32| {
+                seed += 1;
+                det(len, seed, scale)
+            };
+            g.tensor_f32("tokens.weight", &[symbols.len(), c], &next(symbols.len() * c, 0.2));
+            g.tensor_f32("stress.weight", &[6, c], &next(6 * c, 0.1));
+            g.tensor_f32("voices.weight", &[2, c], &next(2 * c, 0.2));
+            g.tensor_f32("frame_voices.weight", &[2, c], &next(2 * c, 0.2));
+            let lin = |g: &mut MiniGguf, name: &str, out_d: usize, in_d: usize, next: &mut dyn FnMut(usize, f32) -> Vec<f32>| {
+                g.tensor_f32(format!("{name}.weight"), &[out_d, in_d], &next(out_d * in_d, 0.1));
+                g.tensor_f32(format!("{name}.bias"), &[out_d], &next(out_d, 0.05));
+            };
+            let norm = |g: &mut MiniGguf, name: &str, dim: usize| {
+                g.tensor_f32(format!("{name}.weight"), &[dim], &vec![1.0; dim]);
+                g.tensor_f32(format!("{name}.bias"), &[dim], &vec![0.0; dim]);
+            };
+            lin(&mut g, "duration.conv1", pred, 3 * c, &mut next);
+            norm(&mut g, "duration.norm1", pred);
+            lin(&mut g, "duration.conv2", pred, 3 * pred, &mut next);
+            norm(&mut g, "duration.norm2", pred);
+            g.tensor_f32("duration.out.weight", &[2, pred], &next(2 * pred, 0.05));
+            g.tensor_f32("duration.out.bias", &[2], &[1.5, 0.5]);
+            lin(&mut g, "frame_position", c, 3, &mut next);
+            lin(&mut g, "prosody_head", 3, c, &mut next);
+            lin(&mut g, "prosody_projection", c, 3, &mut next);
+            lin(&mut g, "vocoder.harmonic", h_out, c, &mut next);
+            lin(&mut g, "vocoder.noise", n_out, c, &mut next);
+            for stack in ["encoder", "prosody_stack", "acoustic_stack"] {
+                norm(&mut g, &format!("{stack}.norm"), c);
+                let at = format!("{stack}.blocks.0");
+                norm(&mut g, &format!("{at}.norm1"), c);
+                lin(&mut g, &format!("{at}.attention.qkv"), 3 * c, c, &mut next);
+                lin(&mut g, &format!("{at}.attention.out"), c, c, &mut next);
+                norm(&mut g, &format!("{at}.norm2"), c);
+                g.tensor_f32(format!("{at}.depthwise.weight"), &[c, kernel], &next(c * kernel, 0.1));
+                g.tensor_f32(format!("{at}.depthwise.bias"), &[c], &next(c, 0.05));
+                lin(&mut g, &format!("{at}.expand"), ff, c, &mut next);
+                lin(&mut g, &format!("{at}.project"), c, ff, &mut next);
+            }
+            g.build()
+        }
+
+        fn tiny_film_bytes(voice: &str, base_voice: i32, zero_init: bool, seed_base: u64) -> Vec<u8> {
+            let (c, p, r, h_out, n_out) = (16usize, 16usize, 4usize, 14usize, 12usize);
+            let mut g = MiniGguf::new();
+            g.kv("general.architecture", Value::Str("mili_tts_film_v1".to_owned()));
+            g.kv("general.type", Value::Str("adapter".to_owned()));
+            g.kv("general.name", Value::Str(format!("adapter-{voice}")));
+            g.kv("general.version", Value::Str("1".to_owned()));
+            g.kv("general.license", Value::Str("Apache-2.0".to_owned()));
+            g.kv("general.file_type", Value::U32(0));
+            g.kv("film.version", Value::U32(1));
+            g.kv("film.weights", Value::Str("f32".to_owned()));
+            g.kv("film.voice_name", Value::Str(voice.to_owned()));
+            g.kv("film.channels", Value::U32(c as u32));
+            g.kv("film.predictor_channels", Value::U32(p as u32));
+            g.kv("film.encoder_layers", Value::U32(1));
+            g.kv("film.prosody_layers", Value::U32(1));
+            g.kv("film.acoustic_layers", Value::U32(1));
+            g.kv("film.harmonic_out_dim", Value::U32(h_out as u32));
+            g.kv("film.noise_out_dim", Value::U32(n_out as u32));
+            g.kv("film.encoder_rank", Value::U32(r as u32));
+            g.kv("film.prosody_rank", Value::U32(r as u32));
+            g.kv("film.acoustic_rank", Value::U32(r as u32));
+            g.kv("film.vocoder_rank", Value::U32(r as u32));
+            g.kv("film.base_voice_index", Value::I32(base_voice));
+            g.kv("film.base_trunk_sha256", Value::Str("trunksha01".to_owned()));
+
+            let mut seed = seed_base;
+            let mut vals = |len: usize, z: bool, scale: f32| {
+                seed += 1;
+                if z { vec![0.0; len] } else { det(len, seed, scale) }
+            };
+            g.tensor_f32("token_voice_delta", &[c], &vals(c, zero_init, 0.15));
+            g.tensor_f32("frame_voice_delta", &[c], &vals(c, zero_init, 0.15));
+            for prefix in ["encoder", "prosody", "acoustic"] {
+                g.tensor_f32(format!("{prefix}_films.0.gamma"), &[c], &vals(c, zero_init, 0.1));
+                g.tensor_f32(format!("{prefix}_films.0.beta"), &[c], &vals(c, zero_init, 0.1));
+                g.tensor_f32(format!("{prefix}_lr.0.down.weight"), &[r, c], &vals(r * c, false, 0.1));
+                g.tensor_f32(format!("{prefix}_lr.0.up.weight"), &[c, r], &vals(c * r, zero_init, 0.1));
+            }
+            g.tensor_f32("duration_film.gamma", &[p], &vals(p, zero_init, 0.1));
+            g.tensor_f32("duration_film.beta", &[p], &vals(p, zero_init, 0.1));
+            g.tensor_f32("duration_bias", &[2], &vals(2, zero_init, 0.1));
+            g.tensor_f32("prosody_out_film.gamma", &[c], &vals(c, zero_init, 0.1));
+            g.tensor_f32("prosody_out_film.beta", &[c], &vals(c, zero_init, 0.1));
+            g.tensor_f32("prosody_head_bias", &[3], &vals(3, zero_init, 0.1));
+            g.tensor_f32("prosody_proj_film.gamma", &[c], &vals(c, zero_init, 0.1));
+            g.tensor_f32("prosody_proj_film.beta", &[c], &vals(c, zero_init, 0.1));
+            g.tensor_f32("acoustic_out_film.gamma", &[c], &vals(c, zero_init, 0.1));
+            g.tensor_f32("acoustic_out_film.beta", &[c], &vals(c, zero_init, 0.1));
+            g.tensor_f32("vocoder_in_film.gamma", &[c], &vals(c, zero_init, 0.1));
+            g.tensor_f32("vocoder_in_film.beta", &[c], &vals(c, zero_init, 0.1));
+            g.tensor_f32("harmonic_lr.down.weight", &[r, c], &vals(r * c, false, 0.1));
+            g.tensor_f32("harmonic_lr.up.weight", &[h_out, r], &vals(h_out * r, zero_init, 0.1));
+            g.tensor_f32("harmonic_bias", &[h_out], &vals(h_out, zero_init, 0.05));
+            g.tensor_f32("noise_lr.down.weight", &[r, c], &vals(r * c, false, 0.1));
+            g.tensor_f32("noise_lr.up.weight", &[n_out, r], &vals(n_out * r, zero_init, 0.1));
+            g.tensor_f32("noise_bias", &[n_out], &vals(n_out, zero_init, 0.05));
+            g.build()
+        }
+
+        #[test]
+        fn film_hotswap_idempotency_and_error_isolation() {
+            let trunk_file = TempFile::write("trunk", &tiny_trunk_bytes());
+            let film_a_bytes = tiny_film_bytes("voice_alpha", 0, false, 100);
+            let film_b_bytes = tiny_film_bytes("voice_beta", -1, false, 200);
+            let film_zero_bytes = tiny_film_bytes("voice_zero", 0, true, 300);
+            let film_a_file = TempFile::write("film_a", &film_a_bytes);
+
+            let syms: Vec<String> = ["<bos>", "n", "a", "h", "ao", "<eos>"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let pitch = [0u8, 1, 1, 3, 3, 0];
+
+            let mut engine = ChibiEngine::from_paths_optional(&trunk_file.0, None, None)
+                .expect("trunk should load");
+            assert!(engine.film_meta().is_none());
+            assert!(engine.active_voice_name().is_none());
+
+            let bare_wav = engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("suqing"), seed: 9, ..Default::default() })
+                .expect("bare synth");
+
+            engine.load_film_adapter_bytes(&film_zero_bytes).expect("zero film");
+            let zero_wav = engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("voice_zero"), seed: 9, ..Default::default() })
+                .expect("zero film synth");
+            assert_eq!(bare_wav, zero_wav);
+
+            let meta_a = engine.load_film_adapter(&film_a_file.0).expect("load A");
+            assert_eq!(meta_a.voice_name, "voice_alpha");
+            assert_eq!(meta_a.base_voice, BaseVoice::Index(0));
+            assert_eq!(engine.active_voice_name(), Some("voice_alpha"));
+
+            let wav_a1 = engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: None, seed: 9, ..Default::default() })
+                .expect("synth A with None voice");
+            let wav_a1_named = engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("voice_alpha"), seed: 9, ..Default::default() })
+                .expect("synth A with matching voice");
+            assert_eq!(wav_a1, wav_a1_named);
+            assert_ne!(wav_a1, bare_wav);
+
+            let mismatch_err = engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("suqing"), seed: 9, ..Default::default() })
+                .unwrap_err();
+            assert_eq!(mismatch_err.code, ErrorCode::InvalidArgument);
+
+            let bad_err = engine.load_film_adapter_bytes(b"not a gguf").unwrap_err();
+            assert_eq!(bad_err.code, ErrorCode::IoOrModelLoad);
+            assert_eq!(engine.active_voice_name(), Some("voice_alpha"));
+
+            let meta_b = engine.load_film_adapter_bytes(&film_b_bytes).expect("load B");
+            assert_eq!(meta_b.base_voice, BaseVoice::Mean);
+            let wav_b = engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("voice_beta"), seed: 9, ..Default::default() })
+                .expect("synth B");
+            assert_ne!(wav_b, wav_a1);
+            assert_ne!(wav_b, bare_wav);
+
+            engine.clear_film_adapter();
+            assert!(engine.film_meta().is_none());
+            let bare_wav2 = engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("suqing"), seed: 9, ..Default::default() })
+                .expect("bare synth 2");
+            assert_eq!(bare_wav, bare_wav2);
+
+            engine.load_film_adapter_bytes(&film_a_bytes).expect("reload A");
+            let wav_a2 = engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("voice_alpha"), seed: 9, ..Default::default() })
+                .expect("synth A 2");
+            assert_eq!(wav_a1, wav_a2);
+
+            let direct_engine = ChibiEngine::from_paths_with_film(&trunk_file.0, &film_a_file.0, None, None)
+                .expect("from_paths_with_film");
+            let (out_st, stages) = direct_engine
+                .synthesize_layer1_stages(&syms, &pitch, SynthesisParams { voice: Some("voice_alpha"), seed: 9, ..Default::default() }, None, None, None)
+                .expect("stages");
+            assert_eq!(stages.hidden.len(), syms.len() * 16);
+            assert_eq!(out_st.durations.len(), syms.len());
+            assert_eq!(stages.acoustic.len(), out_st.f0.len() * 16);
+            let direct_wav = direct_engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("voice_alpha"), seed: 9, ..Default::default() })
+                .expect("direct wav");
+            assert_eq!(wav_a1, direct_wav);
+
+            let zh_engine = ChibiEngine::from_mandarin_paths_with_film(&trunk_file.0, &film_a_file.0, None)
+                .expect("from_mandarin_paths_with_film");
+            assert_eq!(zh_engine.active_voice_name(), Some("voice_alpha"));
+            let zh_wav = zh_engine
+                .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("voice_alpha"), seed: 9, ..Default::default() })
+                .expect("zh wav");
+            assert_eq!(wav_a1, zh_wav);
         }
     }
 }

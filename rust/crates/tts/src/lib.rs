@@ -3,6 +3,7 @@
 pub mod config;
 mod fastmath;
 mod fft;
+pub mod film;
 pub mod layout;
 pub mod model;
 mod ops;

@@ -48,6 +48,13 @@ impl Gguf<'_> {
         }
     }
 
+    pub fn i32(&self, key: &str) -> Result<i32, String> {
+        match self.value(key)? {
+            Value::I32(v) => Ok(*v),
+            _ => Err(Self::wrong(key, "an i32")),
+        }
+    }
+
     pub fn usize(&self, key: &str) -> Result<usize, String> {
         self.u32(key).map(|v| v as usize)
     }

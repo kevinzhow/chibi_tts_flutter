@@ -29,6 +29,10 @@ publish.workspace = true
 name = "chibi_tts_ffi"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "mili_film_runner"
+path = "src/bin/mili_film_runner.rs"
+
 [dependencies]
 chibi-core.workspace = true
 chibi-yomi.workspace = true

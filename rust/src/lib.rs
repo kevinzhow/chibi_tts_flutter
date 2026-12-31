@@ -3,6 +3,7 @@ pub mod ffi;
 pub mod frontend;
 pub mod wav;
 
+pub use chibi_tts::film::{BaseVoice, FilmMeta};
 pub use engine::{
     ChibiEngine, EngineError, ErrorCode, Layer1Span, SynthesisOutput, SynthesisParams, TimingSpan,
 };
