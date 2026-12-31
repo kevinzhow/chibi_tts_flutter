@@ -52,6 +52,8 @@ pub struct Config {
     pub phones: Vec<bool>,
     pub vowels: Vec<bool>,
     pub edges: Vec<bool>,
+    /// Optional trunk checkpoint hash from `chibi.checkpoint.sha256`, used to verify FiLM adapter compatibility.
+    pub checkpoint_sha256: Option<String>,
 }
 
 // chibi_tts.text: the symbols of layout ja-l1-1 that are not phonemes, and the vowels.
@@ -147,6 +149,11 @@ impl Config {
             Some(60.0),
         )?
         .map(|(hz, db)| eval_raised_cosine_db_to_lin(&hz, &db, bins, sample_rate, synth_fft));
+        let checkpoint_sha256 = if g.keys.contains_key("chibi.checkpoint.sha256") {
+            Some(g.str("chibi.checkpoint.sha256")?.to_owned())
+        } else {
+            None
+        };
         Ok(Config {
             channels: int("channels")?, heads: int("heads")?, feedforward: int("feedforward")?, kernel: int("kernel")?,
             encoder_layers: int("encoder_layers")?, prosody_layers: int("prosody_layers")?, acoustic_layers: int("acoustic_layers")?,
@@ -160,6 +167,7 @@ impl Config {
             phase_start: float("phase_noise_start")?, phase_full: float("phase_noise_full")?,
             phase_noise_curve, ola_gain_lin,
             symbols, voices, phase_noise, phones, vowels, edges,
+            checkpoint_sha256,
         })
     }
 }
