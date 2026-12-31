@@ -113,6 +113,63 @@ impl std::fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
+/// Calibrated v0.3.0 per-language speaking rate defaults (`zh=0.98`, `en=0.92`, `cs=0.95`).
+pub const CALIBRATED_SPEED_ZH: f32 = 0.98;
+pub const CALIBRATED_SPEED_EN: f32 = 0.92;
+pub const CALIBRATED_SPEED_CS: f32 = 0.95;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibratedLanguage {
+    Zh,
+    En,
+    Cs,
+}
+
+impl CalibratedLanguage {
+    pub const fn default_speed(self) -> f32 {
+        match self {
+            Self::Zh => CALIBRATED_SPEED_ZH,
+            Self::En => CALIBRATED_SPEED_EN,
+            Self::Cs => CALIBRATED_SPEED_CS,
+        }
+    }
+}
+
+fn is_hanzi_char(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+/// Detect whether `text` is Mandarin (`Zh`), English (`En`), or code-switched (`Cs`).
+pub fn detect_text_language(text: &str) -> CalibratedLanguage {
+    let mut has_zh = false;
+    let mut has_en = false;
+    for ch in text.chars() {
+        if is_hanzi_char(ch) {
+            has_zh = true;
+        } else if ch.is_ascii_alphabetic() {
+            has_en = true;
+        }
+        if has_zh && has_en {
+            return CalibratedLanguage::Cs;
+        }
+    }
+    if has_en {
+        CalibratedLanguage::En
+    } else {
+        CalibratedLanguage::Zh
+    }
+}
+
+/// Return calibrated v0.3.0 default speed for `text` (`zh=0.98`, `en=0.92`, `cs=0.95`).
+pub fn calibrated_speed_for_text(text: &str) -> f32 {
+    detect_text_language(text).default_speed()
+}
+
+/// Return explicit `speed` override if provided, otherwise calibrated default for `text`.
+pub fn resolve_speed(speed: Option<f32>, text: &str) -> f32 {
+    speed.unwrap_or_else(|| calibrated_speed_for_text(text))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SynthesisParams<'a> {
     pub voice: Option<&'a str>,
@@ -2282,6 +2339,18 @@ mod tests {
                 .synthesize_layer1_wav(&syms, &pitch, SynthesisParams { voice: Some("voice_alpha"), seed: 9, ..Default::default() })
                 .expect("zh wav");
             assert_eq!(wav_a1, zh_wav);
+        }
+
+        #[test]
+        fn calibrated_default_speeds_and_override() {
+            assert_eq!(detect_text_language("今天天气很好。"), CalibratedLanguage::Zh);
+            assert_eq!(detect_text_language("Good morning, how are you?"), CalibratedLanguage::En);
+            assert_eq!(detect_text_language("这个 audio pipeline 很快。"), CalibratedLanguage::Cs);
+            assert!((calibrated_speed_for_text("今天天气很好。") - 0.98).abs() < 1e-6);
+            assert!((calibrated_speed_for_text("Good morning!") - 0.92).abs() < 1e-6);
+            assert!((calibrated_speed_for_text("测试 API") - 0.95).abs() < 1e-6);
+            assert!((resolve_speed(None, "Good morning!") - 0.92).abs() < 1e-6);
+            assert!((resolve_speed(Some(1.15), "Good morning!") - 1.15).abs() < 1e-6);
         }
     }
 }

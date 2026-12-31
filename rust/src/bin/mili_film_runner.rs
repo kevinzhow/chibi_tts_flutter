@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use chibi_tts_ffi::{ChibiEngine, SynthesisParams};
+use chibi_tts_ffi::{ChibiEngine, SynthesisParams, resolve_speed};
 use serde::{Deserialize, Serialize};
 use zh_frontend::{FrontendOutput, MiliYomiZh, ZhFrontend};
 
@@ -293,7 +293,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut report_path: Option<PathBuf> = None;
     let mut dump_stages_dir: Option<PathBuf> = None;
     let mut default_voice: Option<String> = None;
-    let mut speed: f32 = 1.0;
+    let mut speed_override: Option<f32> = Some(1.0);
     let mut warmup_runs: usize = 1;
     let mut measured_runs: usize = 5;
     let mut seed: u32 = 0;
@@ -313,7 +313,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--report" => report_path = Some(PathBuf::from(next_arg(&args, &mut i, flag)?)),
             "--dump-stages" => dump_stages_dir = Some(PathBuf::from(next_arg(&args, &mut i, flag)?)),
             "--voice" => default_voice = Some(next_arg(&args, &mut i, flag)?.to_owned()),
-            "--speed" => speed = next_arg(&args, &mut i, flag)?.parse()?,
+            "--speed" => {
+                let raw = next_arg(&args, &mut i, flag)?;
+                if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("calibrated") {
+                    speed_override = None;
+                } else {
+                    speed_override = Some(raw.parse()?);
+                }
+            }
             "--warmup" => warmup_runs = next_arg(&args, &mut i, flag)?.parse()?,
             "--runs" => measured_runs = next_arg(&args, &mut i, flag)?.parse()?,
             "--seed" => seed = next_arg(&args, &mut i, flag)?.parse()?,
@@ -390,10 +397,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let res = run_frontend(&fe, yomi.as_ref().as_ref(), &first.text);
             (res.symbols, res.tones)
         };
+        let hs_speed = resolve_speed(speed_override, &first.text);
         let bare_voice = engine.voices().first().cloned();
         let bare_params = SynthesisParams {
             voice: bare_voice.as_deref(),
-            speed,
+            speed: hs_speed,
             pitch_shift: 0.0,
             seed,
         };
@@ -406,7 +414,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let vname = fresh.active_voice_name().map(str::to_owned);
             let p = SynthesisParams {
                 voice: vname.as_deref(),
-                speed,
+                speed: hs_speed,
                 pitch_shift: 0.0,
                 seed,
             };
@@ -418,7 +426,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let vname = engine.load_film_adapter(sp)?.voice_name.clone();
             let p = SynthesisParams {
                 voice: Some(vname.as_str()),
-                speed,
+                speed: hs_speed,
                 pitch_shift: 0.0,
                 seed,
             };
@@ -436,7 +444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let vname = engine.load_film_adapter(first_sp)?.voice_name.clone();
             let p = SynthesisParams {
                 voice: Some(vname.as_str()),
-                speed,
+                speed: hs_speed,
                 pitch_shift: 0.0,
                 seed,
             };
@@ -548,9 +556,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let zero_buf = if zero_noise { vec![0.0f32; 3000 * engine.hop()] } else { Vec::new() };
         let noise_arg = if zero_noise { Some(zero_buf.as_slice()) } else { None };
         for p in prepared.iter() {
+            let item_speed = resolve_speed(speed_override, &p.item.text);
             let params = SynthesisParams {
                 voice: Some(p.voice_name.as_str()),
-                speed,
+                speed: item_speed,
                 pitch_shift: 0.0,
                 seed,
             };
@@ -579,7 +588,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 voice: p.voice_name.clone(),
                 symbols: p.symbols.clone(),
                 tones: p.tones.clone(),
-                speed,
+                speed: item_speed,
                 seed,
                 sample_rate,
                 n_tokens,
@@ -604,9 +613,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(p) = prepared.first() {
+        let item_speed = resolve_speed(speed_override, &p.item.text);
         let params = SynthesisParams {
             voice: Some(p.voice_name.as_str()),
-            speed,
+            speed: item_speed,
             pitch_shift: 0.0,
             seed,
         };
@@ -641,9 +651,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if threads == 1 {
             for (idx, p) in prepared.iter().enumerate() {
+                let item_speed = resolve_speed(speed_override, &p.item.text);
                 let params = SynthesisParams {
                     voice: Some(p.voice_name.as_str()),
-                    speed,
+                    speed: item_speed,
                     pitch_shift: 0.0,
                     seed,
                 };
@@ -682,9 +693,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             break;
                         }
                         let p = &prepared[idx];
+                        let item_speed = resolve_speed(speed_override, &p.item.text);
                         let params = SynthesisParams {
                             voice: Some(p.voice_name.as_str()),
-                            speed,
+                            speed: item_speed,
                             pitch_shift: 0.0,
                             seed,
                         };
@@ -795,7 +807,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         voices_count: engine.voices().len(),
         frontend_load_ms,
         model_load_ms,
-        speed,
+        speed: speed_override.unwrap_or(0.0),
         threads,
         warmup_runs,
         measured_runs,
