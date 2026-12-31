@@ -5,7 +5,9 @@ pub mod wav;
 
 pub use chibi_tts::film::{BaseVoice, FilmMeta};
 pub use engine::{
-    ChibiEngine, EngineError, ErrorCode, Layer1Span, SynthesisOutput, SynthesisParams, TimingSpan,
+    CALIBRATED_SPEED_CS, CALIBRATED_SPEED_EN, CALIBRATED_SPEED_ZH, CalibratedLanguage, ChibiEngine,
+    EngineError, ErrorCode, Layer1Span, SynthesisOutput, SynthesisParams, TimingSpan,
+    calibrated_speed_for_text, detect_text_language, resolve_speed,
 };
 pub use ffi::{
     ChibiTtsHandle, chibi_tts_create, chibi_tts_create_mandarin, chibi_tts_destroy,
