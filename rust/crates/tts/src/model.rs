@@ -679,7 +679,7 @@ impl<'a> Model<'a> {
         let start_hz = film.and_then(|f| f.meta.phase_noise_start_hz).unwrap_or(c.phase_start);
         let full_hz = film.and_then(|f| f.meta.phase_noise_full_hz).unwrap_or(c.phase_full);
         let field = if let Some(depth) = film.and_then(|f| f.meta.phase_noise) {
-            let depth = if is_singing { depth * 0.20 } else { depth };
+            let depth = if is_singing { depth * SING_PHASE_NOISE_SCALE } else { depth };
             if depth > 0.0 {
                 let rows = harmonic_frames + 2 * smooth;
                 let generated;
@@ -700,7 +700,7 @@ impl<'a> Model<'a> {
                     None => { generated = gaussian(rows * bins, o.seed.wrapping_add(104_729)); &generated[..] }
                 };
                 if is_singing {
-                    let scaled: Vec<f32> = curve.iter().map(|&v| v * 0.20).collect();
+                    let scaled: Vec<f32> = curve.iter().map(|&v| v * SING_PHASE_NOISE_SCALE).collect();
                     Some(phase_field_with_curve(white, bins, smooth, &scaled))
                 } else {
                     Some(phase_field_with_curve(white, bins, smooth, curve))
@@ -714,7 +714,7 @@ impl<'a> Model<'a> {
                 Some(BaseVoice::Index(idx)) => idx,
                 Some(BaseVoice::Mean) => 0,
             };
-            match c.phase_noise.get(voice_idx).copied().map(|d| if is_singing { d * 0.20 } else { d }).filter(|depth| *depth > 0.0) {
+            match c.phase_noise.get(voice_idx).copied().map(|d| if is_singing { d * SING_PHASE_NOISE_SCALE } else { d }).filter(|depth| *depth > 0.0) {
                 Some(depth) => {
                     let rows = harmonic_frames + 2 * smooth;
                     let generated;
@@ -769,7 +769,7 @@ impl<'a> Model<'a> {
             }
             cepstrum[0] += g[here * gw + c.noise_cep + sub % g_steps];
             if vowel_frames.is_some_and(|vf| vf[here]) {
-                cepstrum[0] -= 0.7;
+                cepstrum[0] -= 0.40;
             }
         }, None, None);
         Ok(voiced.iter().zip(&unvoiced).map(|(a, b)| a + b).collect())
@@ -802,7 +802,7 @@ fn level_singing_vowel_harmonics(voiced: &mut [f32], f0: &[f32], vowel_frames: &
     if target <= 1e-4 {
         return;
     }
-    let floor = target * 0.72;
+    let floor = target * 0.60;
     let min_active = target * 0.08;
     let mut raw_gain = vec![1.0f32; frames];
     for t in 0..frames {
@@ -812,7 +812,7 @@ fn level_singing_vowel_harmonics(voiced: &mut [f32], f0: &[f32], vowel_frames: &
             && vowel_frames[t - 1]
             && vowel_frames[t + 1];
         if interior && f0[t] > 0.0 && rms[t] > min_active && rms[t] < floor {
-            raw_gain[t] = (floor / rms[t]).min(2.35);
+            raw_gain[t] = (floor / rms[t]).min(1.65);
         }
     }
     // 5-frame triangular smoothing for click-free envelope transitions.
@@ -839,6 +839,10 @@ fn level_singing_vowel_harmonics(voiced: &mut [f32], f0: &[f32], vowel_frames: &
         }
     }
 }
+
+/// Gentle harmonic phase-noise scaling for singing (28% of speaking depth: adds warm subtle
+/// harmonic air while staying 72% below speaking `1.0` to avoid high-F0 rasp).
+const SING_PHASE_NOISE_SCALE: f32 = 0.28;
 
 /// Maximum vowel frame duration fed into `prosody_stack` / `acoustic_stack` during singing.
 /// Keeping vowel spans within typical speech durations (`<= 12` frames, ~128 ms) prevents the
@@ -1050,7 +1054,8 @@ mod tests {
         let orig_weak = voiced[15 * hop];
         level_singing_vowel_harmonics(&mut voiced, &f0, &vf, hop);
         assert!((voiced[0] - orig_cons).abs() < 1e-6, "consonant frame must stay untouched");
-        assert!(voiced[15 * hop] > orig_weak * 1.8, "weak interior vowel must be lifted");
+        assert!(voiced[15 * hop] > orig_weak * 1.5, "weak interior vowel must be lifted");
+        assert!(voiced[15 * hop] <= orig_weak * 1.66, "lift must respect 1.65x cap");
     }
 
     #[test]
