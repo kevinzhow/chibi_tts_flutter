@@ -468,34 +468,48 @@ impl<'a> Model<'a> {
         if frames == 0 || frames > c.max_frames {
             return Err(String::from("the utterance has no frames or more than max_frames: split the text").into());
         }
-        let mut owner = Vec::with_capacity(frames);
-        let mut place = Vec::with_capacity(frames * 3);
         let is_singing = vocoder_f0.is_some();
-        for (t, &count) in durations.iter().enumerate() {
-            let sustain_vowel = is_singing && c.vowels[ids[t]] && count > 16;
-            let ln_dur = if sustain_vowel {
-                (16.0f32).ln_1p() / 4.0
-            } else {
-                (count as f32).ln_1p() / 4.0
-            };
+        // In singing mode, cap vowel durations entering `prosody_stack` and `acoustic_stack` to
+        // in-distribution speech lengths (`SING_NET_VOWEL_CAP`), then ASR-stretch `acoustic` and
+        // `net_f0` to the full musical durations. This prevents dilated ConvNeXt OOD phantom
+        // closures / -28 dB mid-vowel dropouts on held notes while keeping Speak mode bit-exact.
+        let (net_durs, needs_stretch): (Vec<usize>, bool) = if is_singing {
+            let mut stretched = false;
+            let capped = durations
+                .iter()
+                .enumerate()
+                .map(|(t, &d)| {
+                    if c.vowels[ids[t]] && d > SING_NET_VOWEL_CAP {
+                        stretched = true;
+                        SING_NET_VOWEL_CAP
+                    } else {
+                        d
+                    }
+                })
+                .collect();
+            (capped, stretched)
+        } else {
+            (durations.clone(), false)
+        };
+        let net_frames: usize = net_durs.iter().sum();
+        let mut owner = Vec::with_capacity(net_frames);
+        let mut place = Vec::with_capacity(net_frames * 3);
+        for (t, &count) in net_durs.iter().enumerate() {
+            let ln_dur = (count as f32).ln_1p() / 4.0;
             for k in 0..count {
                 owner.push(t);
-                let relative = if sustain_vowel {
-                    sustain_vowel_relative(k, count)
-                } else {
-                    (k as f32 + 0.5) / count as f32
-                };
+                let relative = (k as f32 + 0.5) / count as f32;
                 place.extend_from_slice(&[relative, 1.0 - relative, ln_dur]);
             }
         }
-        let mut x = self.frame_position.apply(&place, frames);
+        let mut x = self.frame_position.apply(&place, net_frames);
         let frame_voice = self.voice_embedding(
             &self.frame_voices,
             o.voice,
             film,
             film.map(|f| f.frame_voice_delta.as_slice()),
         );
-        for t in 0..frames {
+        for t in 0..net_frames {
             for i in 0..channels {
                 x[t * channels + i] += hidden[owner[t] * channels + i] + frame_voice[i];
             }
@@ -504,12 +518,12 @@ impl<'a> Model<'a> {
         let melody = self.stack(
             &self.prosody_stack,
             x,
-            frames,
+            net_frames,
             film.map(|f| f.prosody_films.as_slice()),
             film.and_then(|f| f.prosody_lr.as_deref()),
             film.map(|f| &f.prosody_out_film),
         );
-        let mut prosody = self.prosody_head.apply(&melody, frames);
+        let mut prosody = self.prosody_head.apply(&melody, net_frames);
         if let Some(f) = film {
             for row in prosody.chunks_exact_mut(3) {
                 row[0] += f.prosody_head_bias[0];
@@ -517,40 +531,45 @@ impl<'a> Model<'a> {
                 row[2] += f.prosody_head_bias[2];
             }
         }
-        for t in 0..frames {
+        for t in 0..net_frames {
             let tok = owner[t];
             if c.vowels[ids[tok]] {
                 prosody[3 * t + 1] = prosody[3 * t + 1].max(2.0);
-                if is_singing && durations[tok] > 16 {
+                if is_singing && durations[tok] > SING_NET_VOWEL_CAP {
                     prosody[3 * t + 2] = prosody[3 * t + 2].max(0.90);
                 }
             }
         }
         if o.pitch_range != 1.0 {
-            let voiced: Vec<usize> = (0..frames).filter(|&t| prosody[3 * t + 1] > 0.0).collect();
+            let voiced: Vec<usize> = (0..net_frames).filter(|&t| prosody[3 * t + 1] > 0.0).collect();
             let mean = voiced.iter().map(|&t| prosody[3 * t]).sum::<f32>() / voiced.len().max(1) as f32;
-            for t in 0..frames {
+            for t in 0..net_frames {
                 prosody[3 * t] = mean + (prosody[3 * t] - mean) * o.pitch_range;
             }
         }
-        let told: Vec<f32> = (0..frames).flat_map(|t| [prosody[3 * t].clamp(-2.0, 1.8), if prosody[3 * t + 1] > 0.0 { 1.0 } else { 0.0 },
+        let told: Vec<f32> = (0..net_frames).flat_map(|t| [prosody[3 * t].clamp(-2.0, 1.8), if prosody[3 * t + 1] > 0.0 { 1.0 } else { 0.0 },
                                                          prosody[3 * t + 2].clamp(-4.5, 3.0)]).collect();
-        let net_f0: Vec<f32> = (0..frames).map(|t| (c.pitch_reference * (prosody[3 * t] + o.pitch_shift).exp()).clamp(c.f0_min, c.f0_max)).collect();
-        let mut x = self.prosody_projection.apply(&told, frames);
+        let net_f0_raw: Vec<f32> = (0..net_frames).map(|t| (c.pitch_reference * (prosody[3 * t] + o.pitch_shift).exp()).clamp(c.f0_min, c.f0_max)).collect();
+        let mut x = self.prosody_projection.apply(&told, net_frames);
         for (a, b) in x.iter_mut().zip(&melody) {
             *a += b;
         }
         if let Some(f) = film {
             f.prosody_proj_film.apply_in_place(&mut x);
         }
-        let acoustic = self.stack(
+        let acoustic_raw = self.stack(
             &self.acoustic_stack,
             x,
-            frames,
+            net_frames,
             film.map(|f| f.acoustic_films.as_slice()),
             film.and_then(|f| f.acoustic_lr.as_deref()),
             film.map(|f| &f.acoustic_out_film),
         );
+        let (acoustic, net_f0, owner) = if needs_stretch {
+            stretch_singing_frames(&acoustic_raw, &net_f0_raw, &net_durs, &durations, frames, channels)
+        } else {
+            (acoustic_raw, net_f0_raw, owner)
+        };
         let f0 = match vocoder_f0 {
             Some(override_fn) => {
                 let overridden = override_fn(&net_f0, &durations)?;
@@ -821,18 +840,66 @@ fn level_singing_vowel_harmonics(voiced: &mut [f32], f0: &[f32], vowel_frames: &
     }
 }
 
-/// Maps a frame index `k` inside a sustained sung vowel (`count > 16`) onto an
-/// Attack (`0.05..0.32`) -> Sustain plateau (`0.32..0.68`) -> Release (`0.68..0.95`) curve so the
-/// body of a held note stays inside the phoneme's high-energy formant sweet spot.
-#[inline]
-fn sustain_vowel_relative(k: usize, count: usize) -> f32 {
-    if k < 4 {
-        0.05 + 0.27 * ((k as f32 + 0.5) / 4.0)
-    } else if k < count - 4 {
-        0.32 + 0.36 * (((k - 4) as f32 + 0.5) / (count - 8) as f32)
-    } else {
-        0.68 + 0.27 * (((k - (count - 4)) as f32 + 0.5) / 4.0)
+/// Maximum vowel frame duration fed into `prosody_stack` / `acoustic_stack` during singing.
+/// Keeping vowel spans within typical speech durations (`<= 12` frames, ~128 ms) prevents the
+/// dilated ConvNeXt acoustic stack from entering out-of-distribution phantom-closure oscillations
+/// on long held notes.
+const SING_NET_VOWEL_CAP: usize = 12;
+
+/// Stretches `acoustic_raw` and `net_f0_raw` from in-distribution `net_durs` to full singing
+/// `durations`, preserving 3 onset and 3 release frames 1:1 for natural consonant coarticulation
+/// while linearly interpolating the steady vowel interior across `[3..dd - 3]`.
+fn stretch_singing_frames(
+    acoustic_raw: &[f32],
+    net_f0_raw: &[f32],
+    net_durs: &[usize],
+    durations: &[usize],
+    frames: usize,
+    channels: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<usize>) {
+    let mut full_ac = vec![0.0f32; frames * channels];
+    let mut full_nf0 = vec![0.0f32; frames];
+    let mut full_own = Vec::with_capacity(frames);
+    let mut src_off = 0usize;
+    let mut dst_off = 0usize;
+    for (tok, (&sd, &dd)) in net_durs.iter().zip(durations).enumerate() {
+        if sd == dd {
+            full_ac[dst_off * channels..(dst_off + dd) * channels]
+                .copy_from_slice(&acoustic_raw[src_off * channels..(src_off + sd) * channels]);
+            full_nf0[dst_off..dst_off + dd].copy_from_slice(&net_f0_raw[src_off..src_off + sd]);
+            full_own.resize(full_own.len() + dd, tok);
+        } else {
+            let edge = 3usize.min(sd / 3);
+            let src_mid = (sd - 2 * edge).max(1);
+            let dst_mid = (dd - 2 * edge).max(1);
+            for k in 0..dd {
+                full_own.push(tok);
+                let u = if k < edge {
+                    k as f32
+                } else if k >= dd - edge {
+                    (sd - (dd - k)) as f32
+                } else {
+                    let frac = (k - edge) as f32 / dst_mid.saturating_sub(1).max(1) as f32;
+                    edge as f32 + frac * src_mid.saturating_sub(1) as f32
+                };
+                let i0 = (u.floor() as usize).min(sd - 1);
+                let i1 = (i0 + 1).min(sd - 1);
+                let w = u - i0 as f32;
+                let s0 = src_off + i0;
+                let s1 = src_off + i1;
+                let d = dst_off + k;
+                full_nf0[d] = net_f0_raw[s0] * (1.0 - w) + net_f0_raw[s1] * w;
+                for ch in 0..channels {
+                    full_ac[d * channels + ch] =
+                        acoustic_raw[s0 * channels + ch] * (1.0 - w)
+                            + acoustic_raw[s1 * channels + ch] * w;
+                }
+            }
+        }
+        src_off += sd;
+        dst_off += dd;
     }
+    (full_ac, full_nf0, full_own)
 }
 
 /// Builds the harmonic pulse excitation. When every frame has `f0[t] > 0.0`, calls `pulse_train`
@@ -1076,22 +1143,43 @@ mod tests {
     }
 
     #[test]
-    fn sustain_vowel_relative_is_monotonic_and_stays_in_sweet_spot() {
-        for count in [17usize, 32, 56, 90] {
-            let vals: Vec<f32> = (0..count).map(|k| sustain_vowel_relative(k, count)).collect();
-            for pair in vals.windows(2) {
-                assert!(pair[0] < pair[1], "count={count}: {} not < {}", pair[0], pair[1]);
-            }
-            assert!(vals[0] > 0.05 && vals[3] < 0.32);
-            for &mid in &vals[4..count - 4] {
-                assert!(mid > 0.32 && mid < 0.68, "count={count}: mid={mid}");
-            }
-            assert!(vals[count - 4] > 0.68 && vals[count - 1] < 0.95);
+    fn stretch_singing_frames_preserves_edges_and_interpolates_interior() {
+        let net_durs = [3usize, 12, 4];
+        let durations = [3usize, 48, 4];
+        let net_frames: usize = net_durs.iter().sum();
+        let frames: usize = durations.iter().sum();
+        let channels = 2usize;
+        let acoustic_raw: Vec<f32> = (0..net_frames)
+            .flat_map(|t| [t as f32, (t as f32) * 10.0])
+            .collect();
+        let net_f0_raw: Vec<f32> = (0..net_frames).map(|t| 200.0 + t as f32).collect();
+
+        let (ac, nf0, own) = stretch_singing_frames(&acoustic_raw, &net_f0_raw, &net_durs, &durations, frames, channels);
+        assert_eq!(ac.len(), frames * channels);
+        assert_eq!(nf0.len(), frames);
+        assert_eq!(own.len(), frames);
+        // Consonant onset (tok 0) and coda (tok 2) are copied 1:1.
+        assert_eq!(&ac[0..3 * channels], &acoustic_raw[0..3 * channels]);
+        assert_eq!(
+            &ac[(frames - 4) * channels..],
+            &acoustic_raw[(net_frames - 4) * channels..]
+        );
+        // Stretched vowel (tok 1) preserves 3 onset frames and 3 release frames 1:1.
+        for k in 0..3 {
+            assert_eq!(ac[(3 + k) * channels], (3 + k) as f32);
+            assert_eq!(ac[(3 + 48 - 3 + k) * channels], (3 + 12 - 3 + k) as f32);
+        }
+        // Interior frames stay monotonically between source frame 3+3=6 and 3+8=11.
+        let mut prev = ac[6 * channels];
+        for k in 3..(48 - 3) {
+            let v = ac[(3 + k) * channels];
+            assert!(v >= prev - 1e-6 && v <= 11.0 + 1e-6, "k={k}: v={v} prev={prev}");
+            prev = v;
         }
     }
 
     #[test]
-    fn vocoder_f0_none_speak_mode_ignores_sustain_mapping_even_on_long_vowel() {
+    fn vocoder_f0_none_speak_mode_ignores_singing_stretch_even_on_long_vowel() {
         let trunk_buf = AlignedBuf::from_bytes(&build_tiny_trunk(None).build());
         let model = Model::new(&trunk_buf.read_gguf().unwrap()).unwrap();
         let ids = [1, 12, 2];
@@ -1117,7 +1205,9 @@ mod tests {
                 |f0, _| Ok(f0.to_vec()),
             )
             .unwrap();
-        assert_ne!(speak.audio, sung.audio, "Singing mode must engage ASR place mapping for count > 16 vowels");
+        assert_eq!(sung.durations, long_durs);
+        assert_eq!(sung.f0.len(), 56);
+        assert_ne!(speak.audio, sung.audio, "Singing mode must stretch vowels > SING_NET_VOWEL_CAP");
         assert!(sung.audio.iter().all(|v| v.is_finite()));
     }
 }
