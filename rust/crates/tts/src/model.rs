@@ -10,7 +10,7 @@ use crate::film::{BaseVoice, FilmAdapter, FilmAffine, LowRank};
 use crate::layout;
 use crate::ops::{convolve, depthwise, kernels, softmax, transposed};
 use crate::fft::Fft;
-use crate::signal::{edge_gain, filter, gaussian, phase_field, phase_field_with_curve, pulse_train};
+use crate::signal::{edge_gain, filter, gaussian, phase_field, phase_field_with_curve, pulse_train, pulse_train_with_phase};
 
 /// Taps of the duration predictor's convolutions.
 const TAPS: usize = 3;
@@ -162,6 +162,17 @@ pub struct Retimed {
     pub f0: Vec<f32>,
     /// How many of the new frames each token has.
     pub durations: Vec<usize>,
+}
+
+/// Strictly opt-in singing vocoder controls for `synthesize_retimed_with_options`.
+/// Default (`0.0`) is bit-exact identical to `synthesize_retimed`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetimeOptions {
+    /// Glottal-phase-synchronized breath noise modulation depth in `[0.0, 1.0]`.
+    /// At `0.0` (default), white noise is untouched.
+    pub glottal_noise_mod: f32,
+    /// Phase offset in radians for `cos(2*pi*ph + offset)` (default `0.0`).
+    pub glottal_phase_offset: f32,
 }
 
 impl<'a> Model<'a> {
@@ -333,7 +344,9 @@ impl<'a> Model<'a> {
             timing,
             None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
             None,
+            None::<fn(&[usize], &[f32]) -> Result<Vec<f32>, E>>,
             None::<fn(&[usize], &[f32]) -> Result<Retimed, E>>,
+            RetimeOptions::default(),
         )
     }
 
@@ -360,7 +373,9 @@ impl<'a> Model<'a> {
             timing,
             None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
             None,
+            None::<fn(&[usize], &[f32]) -> Result<Vec<f32>, E>>,
             None::<fn(&[usize], &[f32]) -> Result<Retimed, E>>,
+            RetimeOptions::default(),
         )
     }
 
@@ -382,7 +397,20 @@ impl<'a> Model<'a> {
         timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
         vocoder_f0: impl FnOnce(&[f32], &[usize]) -> Result<Vec<f32>, E>,
     ) -> Result<Output, E> {
-        self.run(ids, stress, o, film, noise, phase_white, timing, Some(vocoder_f0), None, None::<fn(&[usize], &[f32]) -> Result<Retimed, E>>)
+        self.run(
+            ids,
+            stress,
+            o,
+            film,
+            noise,
+            phase_white,
+            timing,
+            Some(vocoder_f0),
+            None,
+            None::<fn(&[usize], &[f32]) -> Result<Vec<f32>, E>>,
+            None::<fn(&[usize], &[f32]) -> Result<Retimed, E>>,
+            RetimeOptions::default(),
+        )
     }
 
     /// Speaks at the durations of `timing`, then lays the spoken frames out on another time line, such as a song's.
@@ -399,7 +427,51 @@ impl<'a> Model<'a> {
         timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
         retime: impl FnOnce(&[usize], &[f32]) -> Result<Retimed, E>,
     ) -> Result<Output, E> {
-        self.run(ids, stress, o, film, None, None, timing, None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>, None, Some(retime))
+        self.run(
+            ids,
+            stress,
+            o,
+            film,
+            None,
+            None,
+            timing,
+            None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
+            None,
+            None::<fn(&[usize], &[f32]) -> Result<Vec<f32>, E>>,
+            Some(retime),
+            RetimeOptions::default(),
+        )
+    }
+
+    /// Like `synthesize_retimed`, with optional per-source-frame `acoustic_lf0` override (in
+    /// `ln(f0_hz / config.pitch_reference)` units, fed into `prosody_projection` + `acoustic_stack`)
+    /// and optional `RetimeOptions` (glottal-phase-synchronized breath noise modulation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_retimed_with_options<E: From<String>>(
+        &self,
+        ids: &[usize],
+        stress: &[usize],
+        o: &Options,
+        film: Option<&FilmAdapter<'_>>,
+        timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
+        acoustic_lf0: Option<impl FnOnce(&[usize], &[f32]) -> Result<Vec<f32>, E>>,
+        retime: impl FnOnce(&[usize], &[f32]) -> Result<Retimed, E>,
+        retime_opts: RetimeOptions,
+    ) -> Result<Output, E> {
+        self.run(
+            ids,
+            stress,
+            o,
+            film,
+            None,
+            None,
+            timing,
+            None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
+            None,
+            acoustic_lf0,
+            Some(retime),
+            retime_opts,
+        )
     }
 
     /// `synthesize` with its stages. Given `durations`, the frames take them in place of the predicted ones, so that the
@@ -432,7 +504,9 @@ impl<'a> Model<'a> {
             timing,
             None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, String>>,
             Some(&mut stages),
+            None::<fn(&[usize], &[f32]) -> Result<Vec<f32>, String>>,
             None::<fn(&[usize], &[f32]) -> Result<Retimed, String>>,
+            RetimeOptions::default(),
         )?;
         Ok((out, stages))
     }
@@ -452,7 +526,9 @@ impl<'a> Model<'a> {
         timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
         vocoder_f0: Option<impl FnOnce(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
         record: Option<&mut Stages>,
+        acoustic_lf0: Option<impl FnOnce(&[usize], &[f32]) -> Result<Vec<f32>, E>>,
         retime: Option<impl FnOnce(&[usize], &[f32]) -> Result<Retimed, E>>,
+        retime_opts: RetimeOptions,
     ) -> Result<Output, E> {
         let c = &self.config;
         let (n, channels) = (ids.len(), c.channels);
@@ -560,8 +636,24 @@ impl<'a> Model<'a> {
                 prosody[3 * t] = mean + (prosody[3 * t] - mean) * o.pitch_range;
             }
         }
-        let told: Vec<f32> = (0..frames).flat_map(|t| [prosody[3 * t].clamp(-2.0, 1.8), if prosody[3 * t + 1] > 0.0 { 1.0 } else { 0.0 },
-                                                         prosody[3 * t + 2].clamp(-4.5, 3.0)]).collect();
+        let told_lf0 = match acoustic_lf0 {
+            Some(override_fn) => {
+                let spoken_lf0: Vec<f32> = (0..frames).map(|t| prosody[3 * t]).collect();
+                let overridden = override_fn(&durations, &spoken_lf0)?;
+                if overridden.len() != frames {
+                    return Err(String::from("acoustic_lf0 must return one log-F0 per spoken frame").into());
+                }
+                if overridden.iter().any(|v| !v.is_finite()) {
+                    return Err(String::from("acoustic_lf0 must contain finite values").into());
+                }
+                Some(overridden)
+            }
+            None => None,
+        };
+        let told: Vec<f32> = (0..frames).flat_map(|t| {
+            let lf0 = told_lf0.as_ref().map_or(prosody[3 * t], |v| v[t]);
+            [lf0.clamp(-2.0, 1.8), if prosody[3 * t + 1] > 0.0 { 1.0 } else { 0.0 }, prosody[3 * t + 2].clamp(-4.5, 3.0)]
+        }).collect();
         let net_f0: Vec<f32> = (0..frames).map(|t| (c.pitch_reference * (prosody[3 * t] + o.pitch_shift).exp()).clamp(c.f0_min, c.f0_max)).collect();
         let mut x = self.prosody_projection.apply(&told, frames);
         for (a, b) in x.iter_mut().zip(&melody) {
@@ -596,7 +688,7 @@ impl<'a> Model<'a> {
                     moved[t * channels + i] = acoustic[here * channels + i] * (1.0 - w) + acoustic[next * channels + i] * w;
                 }
             }
-            let mut audio = self.vocode(&moved, &f0, &spoken_f0, o, film, noise, phase_white)?;
+            let mut audio = self.vocode(&moved, &f0, &spoken_f0, o, film, noise, phase_white, retime_opts)?;
             let edge = |token: usize| if c.edges[ids[token]] { durations[token] } else { 0 };
             edge_gain(&mut audio, edge(0), edge(n - 1), c.hop);
             return Ok(Output { audio, durations, f0 });
@@ -614,7 +706,7 @@ impl<'a> Model<'a> {
             }
             None => net_f0.clone(),
         };
-        let mut audio = self.vocode(&acoustic, &f0, &net_f0, o, film, noise, phase_white)?;
+        let mut audio = self.vocode(&acoustic, &f0, &net_f0, o, film, noise, phase_white, RetimeOptions::default())?;
         let lead = if c.edges[ids[0]] { durations[0] } else { 0 };
         let trail = if c.edges[ids[n - 1]] { durations[n - 1] } else { 0 };
         edge_gain(&mut audio, lead, trail, c.hop);
@@ -666,6 +758,7 @@ impl<'a> Model<'a> {
         film: Option<&FilmAdapter<'_>>,
         noise: Option<&[f32]>,
         phase_white: Option<&[f32]>,
+        retime_opts: RetimeOptions,
     ) -> Result<Vec<f32>, String> {
         let c = &self.config;
         let frames = f0.len();
@@ -739,7 +832,12 @@ impl<'a> Model<'a> {
             }
         };
         let rotate = field.as_ref().map(|f| move |frame: usize, k: usize| f[frame * bins + k]);
-        let pulses = build_pulses(f0, fallback_f0, c.sample_rate, c.hop, c.harmonic_limit);
+        let glottal_depth = if retime_opts.glottal_noise_mod.is_finite() {
+            retime_opts.glottal_noise_mod.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (pulses, glottal_phase) = build_pulses(f0, fallback_f0, c.sample_rate, c.hop, c.harmonic_limit, glottal_depth > 0.0);
         let voiced = filter(&pulses, &self.synth_fft, c.synth_hop, harmonic_frames, |f, cepstrum| {
             let sub = f.min(h_steps * frames - 1);
             let (here, next) = (sub / h_steps, ((sub + 1) / h_steps).min(frames - 1));
@@ -765,9 +863,21 @@ impl<'a> Model<'a> {
             }
         }
         let generated;
-        let noise = match noise {
+        let modulated;
+        let noise_raw = match noise {
             Some(noise) => noise.get(..samples).ok_or("the noise given is shorter than the utterance's samples")?,
             None => { generated = gaussian(samples, o.seed); &generated[..] }
+        };
+        let noise = if glottal_depth > 0.0 {
+            let phase_off = if retime_opts.glottal_phase_offset.is_finite() {
+                retime_opts.glottal_phase_offset
+            } else {
+                0.0
+            };
+            modulated = modulate_glottal_noise(noise_raw, &glottal_phase, f0, c.hop, glottal_depth, phase_off);
+            &modulated[..]
+        } else {
+            noise_raw
         };
         let unvoiced = filter(noise, &self.noise_fft, c.noise_hop, g_steps * frames + 3, |f, cepstrum| {
             let sub = f.min(g_steps * frames - 1);
@@ -800,10 +910,14 @@ fn sustain_vowel_relative(k: usize, count: usize) -> f32 {
 /// directly for bit-exact parity with standard TTS synthesis. When any frame has `f0[t] <= 0.0`,
 /// fills unvoiced frames with the nearest positive pitch so `pulse_train` never chirps toward 1 Hz,
 /// then smoothly gates those frames to zero.
-fn build_pulses(f0: &[f32], fallback_f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<f32> {
+fn build_pulses(f0: &[f32], fallback_f0: &[f32], sample_rate: f32, hop: usize, limit: f32, record_phase: bool) -> (Vec<f32>, Vec<f32>) {
     let has_unvoiced = f0.iter().any(|&v| v <= 0.0);
     if !has_unvoiced {
-        return pulse_train(f0, sample_rate, hop, limit);
+        return if record_phase {
+            pulse_train_with_phase(f0, sample_rate, hop, limit)
+        } else {
+            (pulse_train(f0, sample_rate, hop, limit), Vec::new())
+        };
     }
     let frames = f0.len();
     let mut continuous = vec![0.0f32; frames];
@@ -824,7 +938,11 @@ fn build_pulses(f0: &[f32], fallback_f0: &[f32], sample_rate: f32, hop: usize, l
             continuous[t] = next_pos.unwrap_or_else(|| fallback_f0[t].max(1.0));
         }
     }
-    let mut pulses = pulse_train(&continuous, sample_rate, hop, limit);
+    let (mut pulses, phases) = if record_phase {
+        pulse_train_with_phase(&continuous, sample_rate, hop, limit)
+    } else {
+        (pulse_train(&continuous, sample_rate, hop, limit), Vec::new())
+    };
     let ramp = (hop / 4).clamp(1, 32);
     let mut prev_gain = if f0[0] > 0.0 { 1.0f32 } else { 0.0f32 };
     for t in 0..frames {
@@ -844,7 +962,40 @@ fn build_pulses(f0: &[f32], fallback_f0: &[f32], sample_rate: f32, hop: usize, l
         }
         prev_gain = target_gain;
     }
-    pulses
+    (pulses, phases)
+}
+
+/// Modulates white excitation noise in lockstep with the glottal phase on voiced singing frames
+/// (`f0[t] > 0.0`), smoothly ramping to unity across voiced/unvoiced boundaries and normalizing
+/// by `1 / sqrt(1 + 0.5 * d^2)` so total noise RMS stays constant.
+fn modulate_glottal_noise(noise: &[f32], phases: &[f32], f0: &[f32], hop: usize, depth: f32, phase_offset: f32) -> Vec<f32> {
+    let mut out = noise.to_vec();
+    let frames = f0.len();
+    let ramp = (hop / 4).clamp(1, 32);
+    let mut prev_gate = if f0[0] > 0.0 { 1.0f32 } else { 0.0f32 };
+    let full_rms_inv = 1.0 / (1.0 + 0.5 * depth * depth).sqrt();
+    for t in 0..frames {
+        let target_gate = if f0[t] > 0.0 { 1.0f32 } else { 0.0f32 };
+        let start = t * hop;
+        if (target_gate - prev_gate).abs() > 0.0 {
+            for i in 0..hop {
+                let g = if i < ramp {
+                    prev_gate + (target_gate - prev_gate) * ((i as f32 + 0.5) / ramp as f32)
+                } else {
+                    target_gate
+                };
+                let d = depth * g;
+                let rms_inv = 1.0 / (1.0 + 0.5 * d * d).sqrt();
+                out[start + i] *= (1.0 + d * (phases[start + i] + phase_offset).cos()) * rms_inv;
+            }
+        } else if target_gate > 0.0 {
+            for i in 0..hop {
+                out[start + i] *= (1.0 + depth * (phases[start + i] + phase_offset).cos()) * full_rms_inv;
+            }
+        }
+        prev_gate = target_gate;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1081,5 +1232,127 @@ mod tests {
         assert!(sing(held.clone(), vec![220.0; 67], vec![4, 60, 4]).is_err());
         assert!(sing(held.clone(), vec![220.0; 68], vec![4, 59, 4]).is_err());
         assert!(sing(held, vec![f32::NAN; 68], vec![4, 60, 4]).is_err());
+    }
+
+    #[test]
+    fn retimed_with_options_defaults_are_bit_exact_and_overrides_work() {
+        let trunk_buf = AlignedBuf::from_bytes(&build_tiny_trunk(None).build());
+        let model = Model::new(&trunk_buf.read_gguf().unwrap()).unwrap();
+        let (ids, stress) = ([1, 50, 12, 51, 20, 2], [0, 1, 1, 3, 3, 0]);
+        let opts = Options { voice: 0, speed: 1.0, pitch_shift: 0.0, pitch_range: 1.0, seed: 19 };
+
+        let base = model
+            .synthesize_retimed::<String>(&ids, &stress, &opts, None, Ok, |durations, energy| {
+                let n = energy.len();
+                Ok(Retimed { source: (0..n).map(|t| t as f32).collect(), f0: vec![300.0; n], durations: durations.to_vec() })
+            })
+            .unwrap();
+        let opt_default = model
+            .synthesize_retimed_with_options::<String>(
+                &ids,
+                &stress,
+                &opts,
+                None,
+                Ok,
+                None::<fn(&[usize], &[f32]) -> Result<Vec<f32>, String>>,
+                |durations, energy| {
+                    let n = energy.len();
+                    Ok(Retimed { source: (0..n).map(|t| t as f32).collect(), f0: vec![300.0; n], durations: durations.to_vec() })
+                },
+                RetimeOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(base.audio, opt_default.audio);
+
+        // Technique 1: acoustic_lf0 override changes acoustic output cleanly.
+        let with_ac_lf0 = model
+            .synthesize_retimed_with_options::<String>(
+                &ids,
+                &stress,
+                &opts,
+                None,
+                Ok,
+                Some(|_durs: &[usize], spoken_lf0: &[f32]| Ok(vec![0.45f32; spoken_lf0.len()])),
+                |durations, energy| {
+                    let n = energy.len();
+                    Ok(Retimed { source: (0..n).map(|t| t as f32).collect(), f0: vec![300.0; n], durations: durations.to_vec() })
+                },
+                RetimeOptions::default(),
+            )
+            .unwrap();
+        assert_ne!(base.audio, with_ac_lf0.audio);
+        assert!(with_ac_lf0.audio.iter().all(|v| v.is_finite()));
+
+        // Technique 2: glottal_noise_mod changes noise branch cleanly while staying finite.
+        let with_glottal = model
+            .synthesize_retimed_with_options::<String>(
+                &ids,
+                &stress,
+                &opts,
+                None,
+                Ok,
+                None::<fn(&[usize], &[f32]) -> Result<Vec<f32>, String>>,
+                |durations, energy| {
+                    let n = energy.len();
+                    Ok(Retimed { source: (0..n).map(|t| t as f32).collect(), f0: vec![300.0; n], durations: durations.to_vec() })
+                },
+                RetimeOptions { glottal_noise_mod: 0.5, glottal_phase_offset: 0.0 },
+            )
+            .unwrap();
+        assert_ne!(base.audio, with_glottal.audio);
+        assert!(with_glottal.audio.iter().all(|v| v.is_finite()));
+
+        // Validation: wrong length and NaN in acoustic_lf0 must error.
+        let err_len = model.synthesize_retimed_with_options::<String>(
+            &ids,
+            &stress,
+            &opts,
+            None,
+            Ok,
+            Some(|_: &[usize], _: &[f32]| Ok(vec![0.0])),
+            |durations, energy| {
+                let n = energy.len();
+                Ok(Retimed { source: (0..n).map(|t| t as f32).collect(), f0: vec![300.0; n], durations: durations.to_vec() })
+            },
+            RetimeOptions::default(),
+        );
+        assert!(err_len.is_err());
+
+        let err_nan = model.synthesize_retimed_with_options::<String>(
+            &ids,
+            &stress,
+            &opts,
+            None,
+            Ok,
+            Some(|_: &[usize], spoken_lf0: &[f32]| Ok(vec![f32::NAN; spoken_lf0.len()])),
+            |durations, energy| {
+                let n = energy.len();
+                Ok(Retimed { source: (0..n).map(|t| t as f32).collect(), f0: vec![300.0; n], durations: durations.to_vec() })
+            },
+            RetimeOptions::default(),
+        );
+        assert!(err_nan.is_err());
+    }
+
+    #[test]
+    fn glottal_noise_modulation_preserves_rms_and_leaves_unvoiced_untouched() {
+        let hop = 256usize;
+        let frames = 200usize;
+        let mut f0 = vec![261.63f32; frames];
+        for slot in &mut f0[..20] {
+            *slot = 0.0;
+        }
+        let (_, phases) = pulse_train_with_phase(&vec![261.63f32; frames], 24_000.0, hop, 0.45);
+        let noise = gaussian(frames * hop, 42);
+        let modulated = modulate_glottal_noise(&noise, &phases, &f0, hop, 0.65, 0.0);
+
+        // Unvoiced frames [0..20) must be bit-exact untouched.
+        assert_eq!(&noise[..20 * hop], &modulated[..20 * hop]);
+
+        // Voiced frames [22..frames) must preserve RMS closely.
+        let start = 22 * hop;
+        let rms_in = (noise[start..].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / (noise.len() - start) as f64).sqrt();
+        let rms_out = (modulated[start..].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / (modulated.len() - start) as f64).sqrt();
+        assert!((rms_in - rms_out).abs() / rms_in < 0.02, "rms_in={rms_in}, rms_out={rms_out}");
     }
 }

@@ -88,11 +88,21 @@ pub fn filter(source: &[f32], fft: &Fft, hop: usize, frames: usize, mut cepstrum
 /// model.pulse_train: a band-limited pulse train with unit power, the frequency interpolated between
 /// frames in the log domain, the phase carried across frames in 24-bit fractions of a cycle.
 pub fn pulse_train(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<f32> {
+    pulse_train_inner(f0, sample_rate, hop, limit, false).0
+}
+
+/// Like `pulse_train`, but also returns the per-sample glottal phase `theta = 2*pi*ph` in `[0, 2*pi)`.
+pub fn pulse_train_with_phase(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> (Vec<f32>, Vec<f32>) {
+    pulse_train_inner(f0, sample_rate, hop, limit, true)
+}
+
+fn pulse_train_inner(f0: &[f32], sample_rate: f32, hop: usize, limit: f32, record_phase: bool) -> (Vec<f32>, Vec<f32>) {
     let frames = f0.len();
     let knots: Vec<f32> = (0..=frames).map(|i| f0[i.min(frames - 1)].max(1.0).ln()).collect();
     let two_pi = (2.0 * PI) as f32;
     let top = limit * sample_rate;
     let mut out = vec![0f32; frames * hop];
+    let mut phases = if record_phase { vec![0f32; frames * hop] } else { Vec::new() };
     let (mut frequency, mut within) = (vec![0f32; hop], vec![0f32; hop]);
     let mut carried: i64 = 0;
     for t in 0..frames {
@@ -110,20 +120,35 @@ pub fn pulse_train(f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<
             *w = sum as f32;
         }
         // Apart from the sum, so that this loop becomes SIMD.
-        for ((o, &w), &f) in out[t * hop..(t + 1) * hop].iter_mut().zip(&within).zip(&frequency) {
-            let cycles = w + start;
-            let theta = two_pi * (cycles - cycles.floor());
-            let harmonics = (top / f).max(1.0);
-            let whole = harmonics.floor();
-            let below = 2.0 * sin_cos(theta / 2.0).0;
-            let peak = sin_cos((whole + 0.5) * theta).0 / below - 0.5;
-            let core = if below.abs() < 1e-6 { whole } else { peak };
-            *o = (core + (harmonics - whole) * sin_cos((whole + 1.0) * theta).1) * (2.0 / harmonics).sqrt();
+        if record_phase {
+            let p_slice = &mut phases[t * hop..(t + 1) * hop];
+            for (((o, p), &w), &f) in out[t * hop..(t + 1) * hop].iter_mut().zip(p_slice.iter_mut()).zip(&within).zip(&frequency) {
+                let cycles = w + start;
+                let theta = two_pi * (cycles - cycles.floor());
+                *p = theta;
+                let harmonics = (top / f).max(1.0);
+                let whole = harmonics.floor();
+                let below = 2.0 * sin_cos(theta / 2.0).0;
+                let peak = sin_cos((whole + 0.5) * theta).0 / below - 0.5;
+                let core = if below.abs() < 1e-6 { whole } else { peak };
+                *o = (core + (harmonics - whole) * sin_cos((whole + 1.0) * theta).1) * (2.0 / harmonics).sqrt();
+            }
+        } else {
+            for ((o, &w), &f) in out[t * hop..(t + 1) * hop].iter_mut().zip(&within).zip(&frequency) {
+                let cycles = w + start;
+                let theta = two_pi * (cycles - cycles.floor());
+                let harmonics = (top / f).max(1.0);
+                let whole = harmonics.floor();
+                let below = 2.0 * sin_cos(theta / 2.0).0;
+                let peak = sin_cos((whole + 0.5) * theta).0 / below - 0.5;
+                let core = if below.abs() < 1e-6 { whole } else { peak };
+                *o = (core + (harmonics - whole) * sin_cos((whole + 1.0) * theta).1) * (2.0 / harmonics).sqrt();
+            }
         }
         let within = within[hop - 1];
         carried += ((within - within.floor()) * PHASE_STEPS as f32).round_ties_even() as i64;
     }
-    out
+    (out, phases)
 }
 
 /// model.edge_gain for one utterance: silence in the first quarter of the leading edge token's frames
