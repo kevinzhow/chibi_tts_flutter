@@ -150,4 +150,4 @@ dart test -r expanded
 
 ## License and attribution
 
-`chibi_tts_flutter` is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full license text and upstream attribution for the vendored `chibi-runtime` crates (`chibi-core`, `chibi-yomi`, and `chibi-tts`).
+`chibi_tts_flutter` is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full license text and upstream attribution for the vendored `chibi-runtime` crates (`chibi-core`, `chibi-yomi`, and `chibi-tts`), as well as credit to [di404/lvdou-tts](https://github.com/di404/lvdou-tts) (MIT License) whose singing synthesis techniques inspired the singing-mode acoustic F0 conditioning and glottal-phase-synchronized breath noise modulation in `chibi-tts`.

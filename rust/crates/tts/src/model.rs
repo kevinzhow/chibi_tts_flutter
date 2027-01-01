@@ -166,6 +166,10 @@ pub struct Retimed {
 
 /// Strictly opt-in singing vocoder controls for `synthesize_retimed_with_options`.
 /// Default (`0.0`) is bit-exact identical to `synthesize_retimed`.
+///
+/// The singing-mode acoustic log-F0 conditioning and glottal-phase-synchronized
+/// breath noise modulation are inspired by `di404/lvdou-tts`
+/// (<https://github.com/di404/lvdou-tts>, MIT License).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RetimeOptions {
     /// Glottal-phase-synchronized breath noise modulation depth in `[0.0, 1.0]`.
@@ -968,6 +972,9 @@ fn build_pulses(f0: &[f32], fallback_f0: &[f32], sample_rate: f32, hop: usize, l
 /// Modulates white excitation noise in lockstep with the glottal phase on voiced singing frames
 /// (`f0[t] > 0.0`), smoothly ramping to unity across voiced/unvoiced boundaries and normalizing
 /// by `1 / sqrt(1 + 0.5 * d^2)` so total noise RMS stays constant.
+///
+/// Inspired by the glottal-synchronous breath noise modulation in `di404/lvdou-tts`
+/// (<https://github.com/di404/lvdou-tts>, MIT License).
 fn modulate_glottal_noise(noise: &[f32], phases: &[f32], f0: &[f32], hop: usize, depth: f32, phase_offset: f32) -> Vec<f32> {
     let mut out = noise.to_vec();
     let frames = f0.len();
