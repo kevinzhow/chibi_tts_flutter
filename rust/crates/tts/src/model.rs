@@ -154,6 +154,16 @@ impl<'a> Tensors<'_, 'a> {
     }
 }
 
+/// A new time line for spoken frames, from the `retime` of `synthesize_retimed`.
+pub struct Retimed {
+    /// For each frame to sound, the spoken frame it is taken from; between two frames they are mixed.
+    pub source: Vec<f32>,
+    /// The pitch of each frame to sound in Hz. At 0 only the noise is heard.
+    pub f0: Vec<f32>,
+    /// How many of the new frames each token has.
+    pub durations: Vec<usize>,
+}
+
 impl<'a> Model<'a> {
     pub fn new(g: &Gguf<'a>) -> Result<Self, String> {
         g.require_layout(layout::ARCH, layout::LAYOUT)?;
@@ -323,6 +333,7 @@ impl<'a> Model<'a> {
             timing,
             None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
             None,
+            None::<fn(&[usize], &[f32]) -> Result<Retimed, E>>,
         )
     }
 
@@ -349,6 +360,7 @@ impl<'a> Model<'a> {
             timing,
             None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
             None,
+            None::<fn(&[usize], &[f32]) -> Result<Retimed, E>>,
         )
     }
 
@@ -370,7 +382,24 @@ impl<'a> Model<'a> {
         timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
         vocoder_f0: impl FnOnce(&[f32], &[usize]) -> Result<Vec<f32>, E>,
     ) -> Result<Output, E> {
-        self.run(ids, stress, o, film, noise, phase_white, timing, Some(vocoder_f0), None)
+        self.run(ids, stress, o, film, noise, phase_white, timing, Some(vocoder_f0), None, None::<fn(&[usize], &[f32]) -> Result<Retimed, E>>)
+    }
+
+    /// Speaks at the durations of `timing`, then lays the spoken frames out on another time line, such as a song's.
+    ///
+    /// The network only ever sees what `timing` gives, so a vowel can be held for as long as wanted while every spoken
+    /// duration stays one the model was trained on. `retime` gets the spoken durations and each spoken frame's energy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_retimed<E: From<String>>(
+        &self,
+        ids: &[usize],
+        stress: &[usize],
+        o: &Options,
+        film: Option<&FilmAdapter<'_>>,
+        timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
+        retime: impl FnOnce(&[usize], &[f32]) -> Result<Retimed, E>,
+    ) -> Result<Output, E> {
+        self.run(ids, stress, o, film, None, None, timing, None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>, None, Some(retime))
     }
 
     /// `synthesize` with its stages. Given `durations`, the frames take them in place of the predicted ones, so that the
@@ -403,6 +432,7 @@ impl<'a> Model<'a> {
             timing,
             None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, String>>,
             Some(&mut stages),
+            None::<fn(&[usize], &[f32]) -> Result<Retimed, String>>,
         )?;
         Ok((out, stages))
     }
@@ -422,6 +452,7 @@ impl<'a> Model<'a> {
         timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
         vocoder_f0: Option<impl FnOnce(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
         record: Option<&mut Stages>,
+        retime: Option<impl FnOnce(&[usize], &[f32]) -> Result<Retimed, E>>,
     ) -> Result<Output, E> {
         let c = &self.config;
         let (n, channels) = (ids.len(), c.channels);
@@ -547,6 +578,29 @@ impl<'a> Model<'a> {
             film.and_then(|f| f.acoustic_lr.as_deref()),
             film.map(|f| &f.acoustic_out_film),
         );
+        if let Some(retime) = retime {
+            let energy: Vec<f32> = prosody.chunks_exact(3).map(|row| row[2]).collect();
+            let Retimed { source, f0, durations } = retime(&durations, &energy)?;
+            if source.is_empty() || f0.len() != source.len() || durations.len() != n || durations.iter().sum::<usize>() != source.len() {
+                return Err(String::from("retime must return a pitch for each frame, and durations of all tokens that add up to the frames").into());
+            }
+            if source.iter().chain(&f0).any(|v| !v.is_finite()) {
+                return Err(String::from("retime must return finite numbers").into());
+            }
+            let (mut moved, mut spoken_f0) = (vec![0f32; source.len() * channels], vec![0f32; source.len()]);
+            for (t, &at) in source.iter().enumerate() {
+                let here = (at.max(0.0) as usize).min(frames - 1);
+                let (next, w) = ((here + 1).min(frames - 1), (at - here as f32).clamp(0.0, 1.0));
+                spoken_f0[t] = net_f0[here] * (1.0 - w) + net_f0[next] * w;
+                for i in 0..channels {
+                    moved[t * channels + i] = acoustic[here * channels + i] * (1.0 - w) + acoustic[next * channels + i] * w;
+                }
+            }
+            let mut audio = self.vocode(&moved, &f0, &spoken_f0, o, film, noise, phase_white)?;
+            let edge = |token: usize| if c.edges[ids[token]] { durations[token] } else { 0 };
+            edge_gain(&mut audio, edge(0), edge(n - 1), c.hop);
+            return Ok(Output { audio, durations, f0 });
+        }
         let f0 = match vocoder_f0 {
             Some(override_fn) => {
                 let overridden = override_fn(&net_f0, &durations)?;
@@ -992,5 +1046,40 @@ mod tests {
             .unwrap();
         assert_ne!(speak.audio, sung.audio, "Singing mode must engage ASR place mapping for count > 20 vowels");
         assert!(sung.audio.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn retimed_onto_its_own_frames_is_the_spoken_audio() {
+        let trunk_buf = AlignedBuf::from_bytes(&build_tiny_trunk(None).build());
+        let model = Model::new(&trunk_buf.read_gguf().unwrap()).unwrap();
+        let (ids, stress) = ([1, 50, 12, 51, 20, 2], [0, 1, 1, 3, 3, 0]);
+        let opts = Options { voice: 0, speed: 1.0, pitch_shift: 0.0, pitch_range: 1.0, seed: 19 };
+        let spoken = model.synthesize_with_film::<String>(&ids, &stress, &opts, None, None, None, Ok).unwrap();
+        let same = model
+            .synthesize_retimed::<String>(&ids, &stress, &opts, None, Ok, |durations, energy| {
+                assert_eq!(energy.len(), durations.iter().sum::<usize>());
+                Ok(Retimed { source: (0..energy.len()).map(|t| t as f32).collect(), f0: spoken.f0.clone(), durations: durations.to_vec() })
+            })
+            .unwrap();
+        assert_eq!(spoken.audio, same.audio);
+        assert_eq!(spoken.durations, same.durations);
+    }
+
+    #[test]
+    fn retimed_holds_a_vowel_longer_than_it_was_spoken_and_refuses_what_does_not_add_up() {
+        let trunk_buf = AlignedBuf::from_bytes(&build_tiny_trunk(None).build());
+        let model = Model::new(&trunk_buf.read_gguf().unwrap()).unwrap();
+        let (ids, stress) = ([1, 12, 2], [0, 1, 0]);
+        let opts = Options { voice: 0, speed: 1.0, pitch_shift: 0.0, pitch_range: 1.0, seed: 7 };
+        let sing = |source: Vec<f32>, f0: Vec<f32>, durations: Vec<usize>| {
+            model.synthesize_retimed::<String>(&ids, &stress, &opts, None, |_| Ok(vec![4, 8, 4]), |_, _| Ok(Retimed { source, f0, durations }))
+        };
+        let held: Vec<f32> = (0..4).map(|t| t as f32).chain((0..60).map(|_| 7.5)).chain((12..16).map(|t| t as f32)).collect();
+        let out = sing(held.clone(), vec![220.0; 68], vec![4, 60, 4]).unwrap();
+        assert_eq!(out.audio.len(), 68 * model.config.hop);
+        assert!(out.audio.iter().all(|v| v.is_finite()));
+        assert!(sing(held.clone(), vec![220.0; 67], vec![4, 60, 4]).is_err());
+        assert!(sing(held.clone(), vec![220.0; 68], vec![4, 59, 4]).is_err());
+        assert!(sing(held, vec![f32::NAN; 68], vec![4, 60, 4]).is_err());
     }
 }
