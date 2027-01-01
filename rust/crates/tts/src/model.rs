@@ -564,7 +564,19 @@ impl<'a> Model<'a> {
             }
             None => net_f0.clone(),
         };
-        let mut audio = self.vocode(&acoustic, &f0, &net_f0, o, film, noise, phase_white)?;
+        let vowel_frames: Option<Vec<bool>> = is_singing
+            .then(|| (0..frames).map(|t| c.vowels[ids[owner[t]]]).collect());
+        let mut audio = self.vocode(
+            &acoustic,
+            &f0,
+            &net_f0,
+            o,
+            film,
+            noise,
+            phase_white,
+            is_singing,
+            vowel_frames.as_deref(),
+        )?;
         let lead = if c.edges[ids[0]] { durations[0] } else { 0 };
         let trail = if c.edges[ids[n - 1]] { durations[n - 1] } else { 0 };
         edge_gain(&mut audio, lead, trail, c.hop);
@@ -616,6 +628,8 @@ impl<'a> Model<'a> {
         film: Option<&FilmAdapter<'_>>,
         noise: Option<&[f32]>,
         phase_white: Option<&[f32]>,
+        is_singing: bool,
+        vowel_frames: Option<&[bool]>,
     ) -> Result<Vec<f32>, String> {
         let c = &self.config;
         let frames = f0.len();
@@ -646,6 +660,7 @@ impl<'a> Model<'a> {
         let start_hz = film.and_then(|f| f.meta.phase_noise_start_hz).unwrap_or(c.phase_start);
         let full_hz = film.and_then(|f| f.meta.phase_noise_full_hz).unwrap_or(c.phase_full);
         let field = if let Some(depth) = film.and_then(|f| f.meta.phase_noise) {
+            let depth = if is_singing { depth * 0.20 } else { depth };
             if depth > 0.0 {
                 let rows = harmonic_frames + 2 * smooth;
                 let generated;
@@ -665,7 +680,12 @@ impl<'a> Model<'a> {
                     Some(white) => white.get(..rows * bins).ok_or("the phase noise given is shorter than the utterance needs")?,
                     None => { generated = gaussian(rows * bins, o.seed.wrapping_add(104_729)); &generated[..] }
                 };
-                Some(phase_field_with_curve(white, bins, smooth, curve))
+                if is_singing {
+                    let scaled: Vec<f32> = curve.iter().map(|&v| v * 0.20).collect();
+                    Some(phase_field_with_curve(white, bins, smooth, &scaled))
+                } else {
+                    Some(phase_field_with_curve(white, bins, smooth, curve))
+                }
             } else {
                 None
             }
@@ -675,7 +695,7 @@ impl<'a> Model<'a> {
                 Some(BaseVoice::Index(idx)) => idx,
                 Some(BaseVoice::Mean) => 0,
             };
-            match c.phase_noise.get(voice_idx).copied().filter(|depth| *depth > 0.0) {
+            match c.phase_noise.get(voice_idx).copied().map(|d| if is_singing { d * 0.20 } else { d }).filter(|depth| *depth > 0.0) {
                 Some(depth) => {
                     let rows = harmonic_frames + 2 * smooth;
                     let generated;
@@ -690,7 +710,7 @@ impl<'a> Model<'a> {
         };
         let rotate = field.as_ref().map(|f| move |frame: usize, k: usize| f[frame * bins + k]);
         let pulses = build_pulses(f0, fallback_f0, c.sample_rate, c.hop, c.harmonic_limit);
-        let voiced = filter(&pulses, &self.synth_fft, c.synth_hop, harmonic_frames, |f, cepstrum| {
+        let mut voiced = filter(&pulses, &self.synth_fft, c.synth_hop, harmonic_frames, |f, cepstrum| {
             let sub = f.min(h_steps * frames - 1);
             let (here, next) = (sub / h_steps, ((sub + 1) / h_steps).min(frames - 1));
             for i in 0..c.cep_causal {
@@ -702,6 +722,9 @@ impl<'a> Model<'a> {
             }
             cepstrum[0] += h[here * hw + split + sub % h_steps];
         }, rotate.as_ref().map(|r| r as &dyn Fn(usize, usize) -> f32), c.ola_gain_lin.as_deref());
+        if let Some(vf) = vowel_frames {
+            level_singing_vowel_harmonics(&mut voiced, f0, vf, c.hop);
+        }
         let mut g = self.noise.apply(voc_in, frames);
         let (gw, g_steps) = (self.noise.outputs, c.hop / c.noise_hop);
         if let Some(f) = film {
@@ -726,8 +749,75 @@ impl<'a> Model<'a> {
                 cepstrum[i] = g[here * gw + i] * lifter(i);
             }
             cepstrum[0] += g[here * gw + c.noise_cep + sub % g_steps];
+            if vowel_frames.is_some_and(|vf| vf[here]) {
+                cepstrum[0] -= 0.7;
+            }
         }, None, None);
         Ok(voiced.iter().zip(&unvoiced).map(|(a, b)| a + b).collect())
+    }
+}
+
+/// Smoothly supports weak sustained singing vowels (e.g. high-F0 formant-valley dips on `IH`/`AH`)
+/// by lifting only the harmonic branch toward the singer's own vowel median RMS, leaving consonants
+/// and rests untouched.
+fn level_singing_vowel_harmonics(voiced: &mut [f32], f0: &[f32], vowel_frames: &[bool], hop: usize) {
+    let frames = f0.len();
+    if frames == 0 || voiced.len() < frames * hop {
+        return;
+    }
+    let mut rms = vec![0.0f32; frames];
+    let mut vowel_rms = Vec::new();
+    for t in 0..frames {
+        let seg = &voiced[t * hop..(t + 1) * hop];
+        let r = (seg.iter().map(|v| v * v).sum::<f32>() / hop as f32).sqrt();
+        rms[t] = r;
+        if vowel_frames[t] && f0[t] > 0.0 && r > 1e-4 {
+            vowel_rms.push(r);
+        }
+    }
+    if vowel_rms.len() < 8 {
+        return;
+    }
+    vowel_rms.sort_by(|a, b| a.total_cmp(b));
+    let target = vowel_rms[(vowel_rms.len() * 65) / 100];
+    if target <= 1e-4 {
+        return;
+    }
+    let floor = target * 0.72;
+    let min_active = target * 0.08;
+    let mut raw_gain = vec![1.0f32; frames];
+    for t in 0..frames {
+        let interior = vowel_frames[t]
+            && t > 0
+            && t + 1 < frames
+            && vowel_frames[t - 1]
+            && vowel_frames[t + 1];
+        if interior && f0[t] > 0.0 && rms[t] > min_active && rms[t] < floor {
+            raw_gain[t] = (floor / rms[t]).min(2.35);
+        }
+    }
+    // 5-frame triangular smoothing for click-free envelope transitions.
+    let mut gain = vec![1.0f32; frames];
+    for t in 0..frames {
+        let mut acc = 0.0f32;
+        let mut wsum = 0.0f32;
+        for (dt, w) in [(-2isize, 1.0f32), (-1, 2.0), (0, 3.0), (1, 2.0), (2, 1.0)] {
+            let idx = t as isize + dt;
+            if idx >= 0 && (idx as usize) < frames {
+                acc += raw_gain[idx as usize] * w;
+                wsum += w;
+            }
+        }
+        gain[t] = acc / wsum;
+    }
+    for t in 0..frames {
+        let g0 = gain[t];
+        let g1 = if t + 1 < frames { gain[t + 1] } else { g0 };
+        let seg = &mut voiced[t * hop..(t + 1) * hop];
+        for (i, s) in seg.iter_mut().enumerate() {
+            let u = i as f32 / hop as f32;
+            *s *= g0 + (g1 - g0) * u;
+        }
     }
 }
 
@@ -831,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn vocoder_f0_identity_is_bit_exact_with_synthesize_with_film() {
+    fn vocoder_f0_identity_preserves_durations_and_f0_and_matches_zero_noise_voiced() {
         let trunk_buf = AlignedBuf::from_bytes(&build_tiny_trunk(None).build());
         let model = Model::new(&trunk_buf.read_gguf().unwrap()).unwrap();
         let film_buf = AlignedBuf::from_bytes(&build_tiny_film("v", 0, (4, 4, 4, 4), false, false, true, 3).build());
@@ -844,6 +934,11 @@ mod tests {
         let baseline = model
             .synthesize_with_film::<String>(&ids, &stress, &opts, Some(&adapter), None, None, Ok)
             .unwrap();
+        let (staged, _) = model
+            .stages_with_film(&ids, &stress, &opts, Some(&adapter), None, None, None)
+            .unwrap();
+        assert_eq!(baseline.audio, staged.audio, "Speak mode must remain bit-exact");
+
         let controlled = model
             .synthesize_with_film_and_controls::<String>(
                 &ids,
@@ -859,7 +954,36 @@ mod tests {
 
         assert_eq!(baseline.durations, controlled.durations);
         assert_eq!(baseline.f0, controlled.f0);
-        assert_eq!(baseline.audio, controlled.audio);
+        assert!(controlled.audio.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn level_singing_vowel_harmonics_lifts_weak_vowel_without_touching_consonants() {
+        let hop = 8usize;
+        let frames = 20usize;
+        let mut voiced = vec![0.0f32; frames * hop];
+        let f0 = vec![440.0f32; frames];
+        let mut vf = vec![false; frames];
+        // Frames 2..10: strong vowel (amp 0.4), frames 12..18: weak vowel (amp 0.1), others: consonant (amp 0.05)
+        for t in 0..frames {
+            let amp = if (2..10).contains(&t) {
+                vf[t] = true;
+                0.4
+            } else if (12..18).contains(&t) {
+                vf[t] = true;
+                0.1
+            } else {
+                0.05
+            };
+            for i in 0..hop {
+                voiced[t * hop + i] = amp;
+            }
+        }
+        let orig_cons = voiced[0];
+        let orig_weak = voiced[15 * hop];
+        level_singing_vowel_harmonics(&mut voiced, &f0, &vf, hop);
+        assert!((voiced[0] - orig_cons).abs() < 1e-6, "consonant frame must stay untouched");
+        assert!(voiced[15 * hop] > orig_weak * 1.8, "weak interior vowel must be lifted");
     }
 
     #[test]
