@@ -15,3 +15,9 @@ This package includes vendored components from upstream open-source projects:
      as rlib only inside the chibi_tts_ffi workspace (omitted example binaries).
    - rust/crates/tts/Cargo.toml: built as rlib only inside the chibi_tts_ffi
      workspace (omitted example binaries).
+
+2. Singing-mode register-adaptive acoustic F0 conditioning and
+   glottal-phase-synchronized breath noise modulation (`RetimeOptions` and
+   `modulate_glottal_noise` in `rust/crates/tts/src/model.rs`):
+   - Inspired by di404/lvdou-tts (MIT License)
+     https://github.com/di404/lvdou-tts
