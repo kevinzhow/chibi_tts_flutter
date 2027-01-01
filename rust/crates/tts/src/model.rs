@@ -313,7 +313,17 @@ impl<'a> Model<'a> {
     /// noise, for comparing with PyTorch.
     pub fn synthesize<E: From<String>>(&self, ids: &[usize], stress: &[usize], o: &Options, noise: Option<&[f32]>, phase_white: Option<&[f32]>,
                                        timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>) -> Result<Output, E> {
-        self.run(ids, stress, o, None, noise, phase_white, timing, None)
+        self.run(
+            ids,
+            stress,
+            o,
+            None,
+            noise,
+            phase_white,
+            timing,
+            None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
+            None,
+        )
     }
 
     /// `synthesize` modulated by an optional hot-swapped `FiLMVoiceAdapterV1`. When `film` is `None`,
@@ -329,7 +339,38 @@ impl<'a> Model<'a> {
         phase_white: Option<&[f32]>,
         timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
     ) -> Result<Output, E> {
-        self.run(ids, stress, o, film, noise, phase_white, timing, None)
+        self.run(
+            ids,
+            stress,
+            o,
+            film,
+            noise,
+            phase_white,
+            timing,
+            None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
+            None,
+        )
+    }
+
+    /// `synthesize_with_film` with an additional vocoder-only F0 override callback.
+    ///
+    /// The acoustic stack always runs on the model's own predicted prosody so formants stay inside
+    /// the training distribution; `vocoder_f0` replaces only the excitation pitch passed to the
+    /// harmonic vocoder and returned in `Output.f0`. Frames with `vocoder_f0[t] <= 0.0` mute the
+    /// harmonic pulse excitation while preserving the noise branch for unvoiced consonants and rests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_with_film_and_controls<E: From<String>>(
+        &self,
+        ids: &[usize],
+        stress: &[usize],
+        o: &Options,
+        film: Option<&FilmAdapter<'_>>,
+        noise: Option<&[f32]>,
+        phase_white: Option<&[f32]>,
+        timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
+        vocoder_f0: impl FnOnce(&[f32], &[usize]) -> Result<Vec<f32>, E>,
+    ) -> Result<Output, E> {
+        self.run(ids, stress, o, film, noise, phase_white, timing, Some(vocoder_f0), None)
     }
 
     /// `synthesize` with its stages. Given `durations`, the frames take them in place of the predicted ones, so that the
@@ -352,7 +393,17 @@ impl<'a> Model<'a> {
     ) -> Result<(Output, Stages), String> {
         let mut stages = Stages::default();
         let timing = |predicted| Ok::<_, String>(durations.map_or(predicted, <[usize]>::to_vec));
-        let out = self.run(ids, stress, o, film, noise, phase_white, timing, Some(&mut stages))?;
+        let out = self.run(
+            ids,
+            stress,
+            o,
+            film,
+            noise,
+            phase_white,
+            timing,
+            None::<fn(&[f32], &[usize]) -> Result<Vec<f32>, String>>,
+            Some(&mut stages),
+        )?;
         Ok((out, stages))
     }
 
@@ -360,8 +411,18 @@ impl<'a> Model<'a> {
     // (2026-11-24).
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn run<E: From<String>>(&self, ids: &[usize], stress: &[usize], o: &Options, film: Option<&FilmAdapter<'_>>, noise: Option<&[f32]>, phase_white: Option<&[f32]>,
-                            timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>, record: Option<&mut Stages>) -> Result<Output, E> {
+    fn run<E: From<String>>(
+        &self,
+        ids: &[usize],
+        stress: &[usize],
+        o: &Options,
+        film: Option<&FilmAdapter<'_>>,
+        noise: Option<&[f32]>,
+        phase_white: Option<&[f32]>,
+        timing: impl FnOnce(Vec<usize>) -> Result<Vec<usize>, E>,
+        vocoder_f0: Option<impl FnOnce(&[f32], &[usize]) -> Result<Vec<f32>, E>>,
+        record: Option<&mut Stages>,
+    ) -> Result<Output, E> {
         let c = &self.config;
         let (n, channels) = (ids.len(), c.channels);
         let voice_ok = film.is_some() || o.voice < self.voices();
@@ -459,7 +520,7 @@ impl<'a> Model<'a> {
         }
         let told: Vec<f32> = (0..frames).flat_map(|t| [prosody[3 * t].clamp(-2.0, 1.8), if prosody[3 * t + 1] > 0.0 { 1.0 } else { 0.0 },
                                                          prosody[3 * t + 2].clamp(-4.5, 3.0)]).collect();
-        let f0: Vec<f32> = (0..frames).map(|t| (c.pitch_reference * (prosody[3 * t] + o.pitch_shift).exp()).clamp(c.f0_min, c.f0_max)).collect();
+        let net_f0: Vec<f32> = (0..frames).map(|t| (c.pitch_reference * (prosody[3 * t] + o.pitch_shift).exp()).clamp(c.f0_min, c.f0_max)).collect();
         let mut x = self.prosody_projection.apply(&told, frames);
         for (a, b) in x.iter_mut().zip(&melody) {
             *a += b;
@@ -475,7 +536,20 @@ impl<'a> Model<'a> {
             film.and_then(|f| f.acoustic_lr.as_deref()),
             film.map(|f| &f.acoustic_out_film),
         );
-        let mut audio = self.vocode(&acoustic, &f0, o, film, noise, phase_white)?;
+        let f0 = match vocoder_f0 {
+            Some(override_fn) => {
+                let overridden = override_fn(&net_f0, &durations)?;
+                if overridden.len() != frames {
+                    return Err(String::from("vocoder_f0 must return one frequency per frame").into());
+                }
+                if overridden.iter().any(|v| !v.is_finite()) {
+                    return Err(String::from("vocoder_f0 must contain finite frequencies").into());
+                }
+                overridden
+            }
+            None => net_f0.clone(),
+        };
+        let mut audio = self.vocode(&acoustic, &f0, &net_f0, o, film, noise, phase_white)?;
         let lead = if c.edges[ids[0]] { durations[0] } else { 0 };
         let trail = if c.edges[ids[n - 1]] { durations[n - 1] } else { 0 };
         edge_gain(&mut audio, lead, trail, c.hop);
@@ -517,10 +591,12 @@ impl<'a> Model<'a> {
     }
 
     /// The source-filter head: a pulse train through each frame's harmonic filter, plus noise through its noise filter.
+    #[allow(clippy::too_many_arguments)]
     fn vocode(
         &self,
         acoustic: &[f32],
         f0: &[f32],
+        fallback_f0: &[f32],
         o: &Options,
         film: Option<&FilmAdapter<'_>>,
         noise: Option<&[f32]>,
@@ -598,7 +674,7 @@ impl<'a> Model<'a> {
             }
         };
         let rotate = field.as_ref().map(|f| move |frame: usize, k: usize| f[frame * bins + k]);
-        let pulses = pulse_train(f0, c.sample_rate, c.hop, c.harmonic_limit);
+        let pulses = build_pulses(f0, fallback_f0, c.sample_rate, c.hop, c.harmonic_limit);
         let voiced = filter(&pulses, &self.synth_fft, c.synth_hop, harmonic_frames, |f, cepstrum| {
             let sub = f.min(h_steps * frames - 1);
             let (here, next) = (sub / h_steps, ((sub + 1) / h_steps).min(frames - 1));
@@ -637,5 +713,212 @@ impl<'a> Model<'a> {
             cepstrum[0] += g[here * gw + c.noise_cep + sub % g_steps];
         }, None, None);
         Ok(voiced.iter().zip(&unvoiced).map(|(a, b)| a + b).collect())
+    }
+}
+
+/// Builds the harmonic pulse excitation. When every frame has `f0[t] > 0.0`, calls `pulse_train`
+/// directly for bit-exact parity with standard TTS synthesis. When any frame has `f0[t] <= 0.0`,
+/// fills unvoiced frames with the nearest positive pitch so `pulse_train` never chirps toward 1 Hz,
+/// then smoothly gates those frames to zero.
+fn build_pulses(f0: &[f32], fallback_f0: &[f32], sample_rate: f32, hop: usize, limit: f32) -> Vec<f32> {
+    let has_unvoiced = f0.iter().any(|&v| v <= 0.0);
+    if !has_unvoiced {
+        return pulse_train(f0, sample_rate, hop, limit);
+    }
+    let frames = f0.len();
+    let mut continuous = vec![0.0f32; frames];
+    let mut last_pos: Option<f32> = None;
+    for t in 0..frames {
+        if f0[t] > 0.0 {
+            continuous[t] = f0[t];
+            last_pos = Some(f0[t]);
+        } else if let Some(prev) = last_pos {
+            continuous[t] = prev;
+        }
+    }
+    let mut next_pos: Option<f32> = None;
+    for t in (0..frames).rev() {
+        if f0[t] > 0.0 {
+            next_pos = Some(f0[t]);
+        } else if continuous[t] <= 0.0 {
+            continuous[t] = next_pos.unwrap_or_else(|| fallback_f0[t].max(1.0));
+        }
+    }
+    let mut pulses = pulse_train(&continuous, sample_rate, hop, limit);
+    let ramp = (hop / 4).clamp(1, 32);
+    let mut prev_gain = if f0[0] > 0.0 { 1.0f32 } else { 0.0f32 };
+    for t in 0..frames {
+        let target_gain = if f0[t] > 0.0 { 1.0f32 } else { 0.0f32 };
+        let frame = &mut pulses[t * hop..(t + 1) * hop];
+        if (target_gain - prev_gain).abs() > 0.0 {
+            for (i, s) in frame.iter_mut().enumerate() {
+                let g = if i < ramp {
+                    prev_gain + (target_gain - prev_gain) * ((i as f32 + 0.5) / ramp as f32)
+                } else {
+                    target_gain
+                };
+                *s *= g;
+            }
+        } else if target_gain == 0.0 {
+            frame.fill(0.0);
+        }
+        prev_gain = target_gain;
+    }
+    pulses
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::film::test_helpers::{AlignedBuf, build_tiny_film, build_tiny_trunk};
+
+    fn estimate_f0_autocorr(samples: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32) -> f32 {
+        let min_lag = (sample_rate / max_hz).floor() as usize;
+        let max_lag = (sample_rate / min_hz).ceil().min((samples.len() / 2) as f32) as usize;
+        let n = samples.len();
+        let mean = samples.iter().copied().sum::<f32>() / n as f32;
+        let centered: Vec<f32> = samples.iter().map(|&s| s - mean).collect();
+        let mut best_lag = min_lag;
+        let mut best_corr = f32::NEG_INFINITY;
+        for lag in min_lag..=max_lag {
+            let mut num = 0.0f32;
+            let mut e1 = 0.0f32;
+            let mut e2 = 0.0f32;
+            for i in 0..(n - lag) {
+                let a = centered[i];
+                let b = centered[i + lag];
+                num += a * b;
+                e1 += a * a;
+                e2 += b * b;
+            }
+            let denom = (e1 * e2).sqrt().max(1e-12);
+            let corr = num / denom;
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = lag;
+            }
+        }
+        sample_rate / best_lag as f32
+    }
+
+    #[test]
+    fn vocoder_f0_identity_is_bit_exact_with_synthesize_with_film() {
+        let trunk_buf = AlignedBuf::from_bytes(&build_tiny_trunk(None).build());
+        let model = Model::new(&trunk_buf.read_gguf().unwrap()).unwrap();
+        let film_buf = AlignedBuf::from_bytes(&build_tiny_film("v", 0, (4, 4, 4, 4), false, false, true, 3).build());
+        let adapter = FilmAdapter::new(&film_buf.read_gguf().unwrap(), &model.config).unwrap();
+
+        let ids = [1, 50, 12, 51, 20, 2];
+        let stress = [0, 1, 1, 3, 3, 0];
+        let opts = Options { voice: 0, speed: 1.0, pitch_shift: 0.0, pitch_range: 1.0, seed: 19 };
+
+        let baseline = model
+            .synthesize_with_film::<String>(&ids, &stress, &opts, Some(&adapter), None, None, Ok)
+            .unwrap();
+        let controlled = model
+            .synthesize_with_film_and_controls::<String>(
+                &ids,
+                &stress,
+                &opts,
+                Some(&adapter),
+                None,
+                None,
+                Ok,
+                |f0, _| Ok(f0.to_vec()),
+            )
+            .unwrap();
+
+        assert_eq!(baseline.durations, controlled.durations);
+        assert_eq!(baseline.f0, controlled.f0);
+        assert_eq!(baseline.audio, controlled.audio);
+    }
+
+    #[test]
+    fn vocoder_f0_constant_c4_tracks_target_pitch_and_mutes_unvoiced_frames() {
+        let trunk_buf = AlignedBuf::from_bytes(&build_tiny_trunk(None).build());
+        let model = Model::new(&trunk_buf.read_gguf().unwrap()).unwrap();
+        let ids = [1, 12, 2];
+        let stress = [0, 1, 0];
+        let opts = Options { voice: 0, speed: 1.0, pitch_shift: 0.0, pitch_range: 1.0, seed: 7 };
+        let c4 = 261.6256f32;
+        // Zero external noise so harmonic fundamental frequency is measured directly.
+        let total_frames = 4 + 48 + 4;
+        let zero_noise = vec![0.0f32; total_frames * model.config.hop];
+
+        let out = model
+            .synthesize_with_film_and_controls::<String>(
+                &ids,
+                &stress,
+                &opts,
+                None,
+                Some(&zero_noise),
+                None,
+                |_| Ok(vec![4, 48, 4]),
+                |net_f0, durs| {
+                    assert_eq!(durs, &[4, 48, 4]);
+                    assert_eq!(net_f0.len(), total_frames);
+                    let mut f0 = vec![0.0f32; total_frames];
+                    for slot in &mut f0[4..52] {
+                        *slot = c4;
+                    }
+                    Ok(f0)
+                },
+            )
+            .unwrap();
+
+        assert_eq!(out.f0.len(), total_frames);
+        assert_eq!(out.f0[0], 0.0);
+        assert!((out.f0[20] - c4).abs() < 1e-4);
+        assert!(out.audio.iter().all(|v| v.is_finite()));
+
+        // Measure steady interior of the vowel at C4.
+        let start = 12 * model.config.hop;
+        let end = 44 * model.config.hop;
+        let measured_hz = estimate_f0_autocorr(&out.audio[start..end], model.config.sample_rate, 120.0, 500.0);
+        assert!(
+            (measured_hz - c4).abs() < 4.0,
+            "expected fundamental near C4 ({c4} Hz), measured {measured_hz} Hz"
+        );
+
+        // Full-unvoiced override with zero noise must produce near-zero output.
+        let silent = model
+            .synthesize_with_film_and_controls::<String>(
+                &ids,
+                &stress,
+                &opts,
+                None,
+                Some(&zero_noise),
+                None,
+                |_| Ok(vec![4, 48, 4]),
+                |net_f0, _| Ok(vec![0.0f32; net_f0.len()]),
+            )
+            .unwrap();
+        let max_abs = silent.audio.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(max_abs < 1e-6, "unvoiced override with zero noise should be silent, got {max_abs}");
+    }
+
+    #[test]
+    fn vocoder_f0_rejects_wrong_length_or_non_finite() {
+        let trunk_buf = AlignedBuf::from_bytes(&build_tiny_trunk(None).build());
+        let model = Model::new(&trunk_buf.read_gguf().unwrap()).unwrap();
+        let ids = [1, 12, 2];
+        let stress = [0, 1, 0];
+        let opts = Options { voice: 0, speed: 1.0, pitch_shift: 0.0, pitch_range: 1.0, seed: 1 };
+
+        let err_len = model
+            .synthesize_with_film_and_controls::<String>(&ids, &stress, &opts, None, None, None, Ok, |_, _| Ok(vec![200.0]))
+            .err()
+            .expect("wrong length must error");
+        assert!(err_len.contains("one frequency per frame"));
+
+        let err_nan = model
+            .synthesize_with_film_and_controls::<String>(&ids, &stress, &opts, None, None, None, Ok, |f0, _| {
+                let mut v = f0.to_vec();
+                v[0] = f32::NAN;
+                Ok(v)
+            })
+            .err()
+            .expect("NaN must error");
+        assert!(err_nan.contains("finite"));
     }
 }
