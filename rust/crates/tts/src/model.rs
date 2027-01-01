@@ -470,11 +470,22 @@ impl<'a> Model<'a> {
         }
         let mut owner = Vec::with_capacity(frames);
         let mut place = Vec::with_capacity(frames * 3);
+        let is_singing = vocoder_f0.is_some();
         for (t, &count) in durations.iter().enumerate() {
+            let sustain_vowel = is_singing && c.vowels[ids[t]] && count > 16;
+            let ln_dur = if sustain_vowel {
+                (16.0f32).ln_1p() / 4.0
+            } else {
+                (count as f32).ln_1p() / 4.0
+            };
             for k in 0..count {
                 owner.push(t);
-                let relative = (k as f32 + 0.5) / count as f32;
-                place.extend_from_slice(&[relative, 1.0 - relative, (count as f32).ln_1p() / 4.0]);
+                let relative = if sustain_vowel {
+                    sustain_vowel_relative(k, count)
+                } else {
+                    (k as f32 + 0.5) / count as f32
+                };
+                place.extend_from_slice(&[relative, 1.0 - relative, ln_dur]);
             }
         }
         let mut x = self.frame_position.apply(&place, frames);
@@ -507,8 +518,12 @@ impl<'a> Model<'a> {
             }
         }
         for t in 0..frames {
-            if c.vowels[ids[owner[t]]] {
+            let tok = owner[t];
+            if c.vowels[ids[tok]] {
                 prosody[3 * t + 1] = prosody[3 * t + 1].max(2.0);
+                if is_singing && durations[tok] > 16 {
+                    prosody[3 * t + 2] = prosody[3 * t + 2].max(0.90);
+                }
             }
         }
         if o.pitch_range != 1.0 {
@@ -716,6 +731,20 @@ impl<'a> Model<'a> {
     }
 }
 
+/// Maps a frame index `k` inside a sustained sung vowel (`count > 16`) onto an
+/// Attack (`0.05..0.32`) -> Sustain plateau (`0.32..0.68`) -> Release (`0.68..0.95`) curve so the
+/// body of a held note stays inside the phoneme's high-energy formant sweet spot.
+#[inline]
+fn sustain_vowel_relative(k: usize, count: usize) -> f32 {
+    if k < 4 {
+        0.05 + 0.27 * ((k as f32 + 0.5) / 4.0)
+    } else if k < count - 4 {
+        0.32 + 0.36 * (((k - 4) as f32 + 0.5) / (count - 8) as f32)
+    } else {
+        0.68 + 0.27 * (((k - (count - 4)) as f32 + 0.5) / 4.0)
+    }
+}
+
 /// Builds the harmonic pulse excitation. When every frame has `f0[t] > 0.0`, calls `pulse_train`
 /// directly for bit-exact parity with standard TTS synthesis. When any frame has `f0[t] <= 0.0`,
 /// fills unvoiced frames with the nearest positive pitch so `pulse_train` never chirps toward 1 Hz,
@@ -920,5 +949,51 @@ mod tests {
             .err()
             .expect("NaN must error");
         assert!(err_nan.contains("finite"));
+    }
+
+    #[test]
+    fn sustain_vowel_relative_is_monotonic_and_stays_in_sweet_spot() {
+        for count in [17usize, 32, 56, 90] {
+            let vals: Vec<f32> = (0..count).map(|k| sustain_vowel_relative(k, count)).collect();
+            for pair in vals.windows(2) {
+                assert!(pair[0] < pair[1], "count={count}: {} not < {}", pair[0], pair[1]);
+            }
+            assert!(vals[0] > 0.05 && vals[3] < 0.32);
+            for &mid in &vals[4..count - 4] {
+                assert!(mid > 0.32 && mid < 0.68, "count={count}: mid={mid}");
+            }
+            assert!(vals[count - 4] > 0.68 && vals[count - 1] < 0.95);
+        }
+    }
+
+    #[test]
+    fn vocoder_f0_none_speak_mode_ignores_sustain_mapping_even_on_long_vowel() {
+        let trunk_buf = AlignedBuf::from_bytes(&build_tiny_trunk(None).build());
+        let model = Model::new(&trunk_buf.read_gguf().unwrap()).unwrap();
+        let ids = [1, 12, 2];
+        let stress = [0, 1, 0];
+        let opts = Options { voice: 0, speed: 1.0, pitch_shift: 0.0, pitch_range: 1.0, seed: 11 };
+        let long_durs = [4usize, 48, 4];
+
+        let speak = model
+            .synthesize_with_film::<String>(&ids, &stress, &opts, None, None, None, |_| Ok(long_durs.to_vec()))
+            .unwrap();
+        let (staged, _) = model.stages_with_film(&ids, &stress, &opts, None, None, None, Some(&long_durs)).unwrap();
+        assert_eq!(speak.audio, staged.audio, "Speak mode must remain bit-exact on long vowels");
+
+        let sung = model
+            .synthesize_with_film_and_controls::<String>(
+                &ids,
+                &stress,
+                &opts,
+                None,
+                None,
+                None,
+                |_| Ok(long_durs.to_vec()),
+                |f0, _| Ok(f0.to_vec()),
+            )
+            .unwrap();
+        assert_ne!(speak.audio, sung.audio, "Singing mode must engage ASR place mapping for count > 16 vowels");
+        assert!(sung.audio.iter().all(|v| v.is_finite()));
     }
 }
