@@ -121,9 +121,14 @@ fn syllables(lyrics: &str) -> Result<Vec<Syllable>, String> {
                 kana
             }
         };
-        let phones: Vec<String> = moras_of(&kana)?.concat();
+        let mut phones: Vec<String> = moras_of(&kana)?.concat();
         let nucleus = phones.iter().position(|p| is_vowel(p)).or_else(|| phones.iter().position(|p| p == "N"));
         let nucleus = nucleus.ok_or_else(|| format!("{kana} cannot be sung on a note"))?;
+        // In speech i and u are whispered between voiceless consonants, as in ひかり, and a note would be lost. A long
+        // vowel never is, so the network is given one; its second half ends the note.
+        if matches!(phones[nucleus].as_str(), "i" | "u") {
+            phones.insert(nucleus, phones[nucleus].clone());
+        }
         out.push(Syllable { phones, nucleus, held: 0, word_start });
         word_start = false;
     }
@@ -491,7 +496,7 @@ mod tests {
     #[test]
     fn kana_become_one_syllable_a_note() {
         let got = syllables("きって ちょーと (しん)").unwrap();
-        assert_eq!(got.iter().map(phones).collect::<Vec<_>>(), ["k i cl", "t e", "ch o", "t o", "sh i N"]);
+        assert_eq!(got.iter().map(phones).collect::<Vec<_>>(), ["k i i cl", "t e", "ch o", "t o", "sh i i N"]);
         assert_eq!(got.iter().map(|s| s.held).collect::<Vec<_>>(), [0, 0, 1, 0, 0]);
         assert_eq!(got.iter().map(|s| s.word_start).collect::<Vec<_>>(), [true, false, true, false, true]);
         assert_eq!(got.iter().map(|s| s.nucleus).collect::<Vec<_>>(), [1, 1, 1, 1, 1]);
