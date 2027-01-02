@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod ffi;
 pub mod frontend;
+pub mod singing;
 pub mod wav;
 
 pub use chibi_tts::film::{BaseVoice, FilmMeta};

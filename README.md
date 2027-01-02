@@ -100,6 +100,23 @@ final result = await worker.synthesizeLayer1Wav(
 );
 ```
 
+## Japanese singing
+
+`singing::sing` (Rust) sings kana lyrics on a score with any `ja-l1-1` voice, such as those of
+[simulacra-inc/chibi-tts](https://huggingface.co/simulacra-inc/chibi-tts). Nothing is retrained. To try it:
+
+```bash
+cat > score.json <<'JSON'
+{"voice": "mio", "bpm": 84, "lyrics": "うさぎ おいし かのやま",
+ "notes": [[65, 1], [65, 1], [65, 1], [67, 1.5], [69, 0.5], [67, 1], [69, 1], [69, 1], [70, 1], [72, 2]]}
+JSON
+cd rust && cargo run --release --bin chibi_sing -- chibi-tts-int8.gguf ../score.json song.wav
+```
+
+A note is `[MIDI number, beats]`, and 0 is a rest. Each note takes one mora. `ー` holds the mora before it on to the next
+note, `っ` belongs to the note before it, `(しん)` puts several morae on one note, and a space is a word boundary. Kana are
+sung as written, so the particles は and へ are written わ and え.
+
 ## Platform support and model provisioning
 
 | Platform | Status | Notes |
