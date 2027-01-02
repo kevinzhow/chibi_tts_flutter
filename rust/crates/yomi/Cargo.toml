@@ -8,6 +8,11 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[features]
+default = ["web"]
+# The JavaScript exports on wasm32. chibi-tts's have some of the same names, so a module of both leaves these out.
+web = []
+
 [dependencies]
 chibi-core.workspace = true
 

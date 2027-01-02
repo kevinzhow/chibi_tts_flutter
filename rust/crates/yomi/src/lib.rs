@@ -4,6 +4,6 @@ pub mod layer1;
 pub mod layout;
 pub mod model;
 mod ops;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "web"))]
 mod web;
 pub mod words;
