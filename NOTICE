@@ -12,7 +12,8 @@ This package includes vendored components from upstream open-source projects:
    - rust/crates/core/src/memory.rs: gated #[global_allocator] behind
      #[cfg(target_arch = "wasm32")] for native staticlib and cdylib portability.
    - rust/crates/yomi/Cargo.toml: scoped serde_json to wasm32 targets and built
-     as rlib only inside the chibi_tts_ffi workspace (omitted example binaries).
+     as rlib only inside the chibi_tts_ffi workspace (omitted example binaries); the JavaScript exports are behind the
+     default feature `web`.
    - rust/crates/tts/Cargo.toml: built as rlib only inside the chibi_tts_ffi
      workspace (omitted example binaries).
 
